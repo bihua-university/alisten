@@ -159,6 +159,8 @@ NSH 的 WebSocket 与 REST 默认地址集中在 `src/utils/config.ts`，Web 生
 - 加入后先接收 `room.snapshot`；`queue.changed`、`playback.changed`、`members.changed`、`settings.changed`、`chat.created` 携带 `revision`
 - 各领域独立丢弃旧 revision；同一 revision 可同时包含队列和播放变化。收到 `sync.required` 时用 `room.sync` 获取完整快照
 
+队列增量只包含 `add/remove/like` 与 32 位 FNV-1a checksum；排序固定为 `likes` 降序、`queuedAtMs` 升序、`source/id` 升序。增量或心跳 checksum 不一致时通过 `queue.get` 单飞恢复，worker 在心跳中只读取缓存 checksum。
+
 ### 消息路由机制
 
 - Store 直接调用 `websocketStore.request(type, data)` 发送 v2 请求；该层处理 pending、超时与断线清理，写操作不自动重放

@@ -28,6 +28,7 @@ export interface HeartbeatRequest {
 export interface HeartbeatResult {
   clientTimeMs: number
   serverTimeMs: number
+  queueChecksum: string
 }
 
 export interface LikeResult {
@@ -64,7 +65,7 @@ export interface PickResult {
 export type PlayMode = 'sequential' | 'random'
 export type PlaybackStatus = 'stopped' | 'playing'
 
-export interface PlayableSong {
+export interface ResolvedSong {
   /** 播放地址对应的 ReplayGain，单位 dB；缺失时读取音频标签。 */
   gain?: number
   album: string
@@ -80,7 +81,7 @@ export interface PlayableSong {
 }
 
 export interface PlaybackData {
-  song: PlayableSong | null
+  song: Song | null
   status: PlaybackStatus
   startedAtMs: number
   positionMs: number
@@ -106,15 +107,31 @@ export interface PlaylistSearchResult {
 }
 
 export interface QueueData {
-  current: QueueItem | null
+  checksum: string
   items: QueueItem[]
-  onlineCount: number
 }
 
 export interface QueueItem {
   likes: number
+  queuedAtMs: number
   song: Song
   user: User
+}
+
+export interface QueueSnapshot {
+  revision: number
+  queue: QueueData
+}
+
+export type QueueOperation
+  = | { type: 'add', item: QueueItem }
+    | { type: 'remove', key: SongRef }
+    | { type: 'like', key: SongRef, likes: number }
+
+export interface QueueChange {
+  revision: number
+  operation: QueueOperation
+  checksum: string
 }
 
 export interface SearchRequest {
@@ -140,7 +157,7 @@ export interface Song {
   name: string
   pictureUrl: string
   source: Source
-  webUrl: string
+  webUrl?: string
 }
 
 export interface SongRef {
@@ -206,7 +223,7 @@ export interface ResponseDataMap {
   'member.update': UserUpdateResult
   'queue.remove': SongRef & { name: string }
   'queue.like': LikeResult
-  'queue.get': QueueData
+  'queue.get': QueueSnapshot
   'playback.skipVote': VoteResult
   'playback.get': PlaybackData
   'settings.get': SettingsData
@@ -217,7 +234,9 @@ export interface ResponseDataMap {
 export interface StoreEventDataMap {
   'chat.message': ChatData
   'members.updated': MembersData
-  'queue.updated': QueueData
+  'queue.updated': QueueSnapshot
+  'queue.patched': QueueChange
+  'queue.verify': string
   'playback.updated': PlaybackData
   'settings.updated': SettingsData
 }

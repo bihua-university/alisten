@@ -1,5 +1,5 @@
 import type { RoomInfo } from '@/types'
-import type { MusicSearchResult, PickRequest, PickResult, PlayableSong, PlaylistSearchResult, SearchRequest } from '@/types/livehouse-protocol'
+import type { MusicSearchResult, PickRequest, PickResult, PlaylistSearchResult, ResolvedSong, SearchRequest } from '@/types/livehouse-protocol'
 import { roomStore } from '@/stores/room-store'
 import { getAppConfig } from './config'
 import { applyEnvironment } from './environment'
@@ -117,6 +117,6 @@ export function recommendMusic(id?: string): Promise<MusicSearchResult> {
   return postMusic<MusicSearchResult>('/api/music/recommend', { id })
 }
 
-export function resolveMusic(source: PlayableSong['source'], id: string): Promise<PlayableSong> {
-  return postMusic<PlayableSong>('/api/music/resolve', { source, id })
+export function resolveMusic(source: ResolvedSong['source'], id: string): Promise<ResolvedSong> {
+  return postMusic<ResolvedSong>('/api/music/resolve', { source, id })
 }

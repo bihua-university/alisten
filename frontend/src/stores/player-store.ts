@@ -1,7 +1,9 @@
 import type { SearchResult, Song } from '@/types'
-import type { PlaybackData, QueueData, QueueItem, Source } from '@/types/livehouse-protocol'
+import type { PlaybackData, QueueChange, QueueItem, QueueSnapshot, Source } from '@/types/livehouse-protocol'
 import { pickMusic as pickMusicAPI, recommendMusic, resolveMusic } from '@/utils/api'
+import { applyQueueChange, queueChecksum, sortQueueItems } from '@/utils/queue'
 import { gainToCoefficient, readReplayGain } from '@/utils/replay-gain'
+import { songWebUrl } from '@/utils/song-url'
 import { localStorage } from '@/utils/storage'
 import { adaptProtocolUser, getDefaultAvatar } from '@/utils/user'
 import { lyricsStore } from './lyrics-store'
@@ -70,7 +72,7 @@ function mapQueueItem(item: QueueItem): Song {
     album: item.song.album || '未知专辑',
     duration: item.song.durationMs,
     cover: item.song.pictureUrl || getDefaultAvatar(item.song.id),
-    webUrl: item.song.webUrl || undefined,
+    webUrl: songWebUrl(item.song.source, item.song.id),
     requestedBy: adaptProtocolUser(item.user),
   }
 }
@@ -107,13 +109,21 @@ class PlayerStore extends Store<PlayerState> {
   private playbackData: PlaybackData | null = null
   private loadedAudioUrl = ''
   private playbackResolution = 0
-  private resolvedPlayback: { key: string, url: string, gain?: number } | null = null
+  private resolvedPlayback: { key: string, url: string, lyric: string, gain?: number } | null = null
   private lastAudioErrorKey = ''
   private replayGainUrl: string | null = null
   private replayGainDb: number | undefined
   private replayGainCoefficient: number | null = null
   private replayGainRequest: AbortController | null = null
   private gainCoefficient = DEFAULT_GAIN_COEFFICIENT
+  private queueItems: QueueItem[] = []
+  private queueRevision = -1
+  private queueChecksumValue = queueChecksum([])
+  private queueInitialized = false
+  private queueSyncing = false
+  private queueNeedsSync = false
+  private queueGeneration = 0
+  private pendingQueueChanges: QueueChange[] = []
 
   constructor() {
     super({
@@ -136,6 +146,13 @@ class PlayerStore extends Store<PlayerState> {
     })
     websocketStore.registerEventHandler('queue.updated', (data) => {
       this.applyQueue(data)
+    })
+    websocketStore.registerEventHandler('queue.patched', (data) => {
+      this.applyIncrementalQueue(data)
+    })
+    websocketStore.registerEventHandler('queue.verify', (checksum) => {
+      if (this.queueInitialized && !this.queueSyncing && checksum !== this.queueChecksumValue)
+        void this.syncQueue()
     })
   }
 
@@ -161,7 +178,7 @@ class PlayerStore extends Store<PlayerState> {
     if (this.lastAudioErrorKey !== key)
       this.lastAudioErrorKey = ''
     if (this.resolvedPlayback?.key === key) {
-      this.applyResolvedPlayback(data, this.resolvedPlayback.url, this.resolvedPlayback.gain)
+      this.applyResolvedPlayback(data, this.resolvedPlayback.url, this.resolvedPlayback.lyric, this.resolvedPlayback.gain)
       // Reconnect snapshots may describe the same track. Reuse the loaded
       // source and seek once to the room's current position instead of waiting
       // for an onLoad event that will never repeat for an unchanged URL.
@@ -170,20 +187,21 @@ class PlayerStore extends Store<PlayerState> {
     }
     if (this.state.currentSong?.id !== song.id || this.state.currentSong.source !== song.source)
       this.setState({ isPlaying: false })
-    this.applyResolvedPlayback(data, '')
+    this.applyResolvedPlayback(data, '', '')
     try {
       const resolved = await resolveMusic(song.source, song.id)
       if (resolution !== this.playbackResolution)
         return
-      this.resolvedPlayback = { key, url: resolved.url, gain: resolved.gain }
-      this.applyResolvedPlayback(data, resolved.url, resolved.gain)
+      const lyric = resolved.lyric || ''
+      this.resolvedPlayback = { key, url: resolved.url, lyric, gain: resolved.gain }
+      this.applyResolvedPlayback(data, resolved.url, lyric, resolved.gain)
     } catch (error) {
       if (resolution === this.playbackResolution)
         notificationStore.error(error instanceof Error ? error.message : '获取播放地址失败')
     }
   }
 
-  private applyResolvedPlayback(data: PlaybackData, url: string, gain?: number) {
+  private applyResolvedPlayback(data: PlaybackData, url: string, lyricContent: string, gain?: number) {
     const song = data.song!
     const lyricTrack = `${song.source}:${song.id}:${data.startedAtMs}`
     const trackChanged = lyricTrack !== this.lastLyricTrack
@@ -201,12 +219,11 @@ class PlayerStore extends Store<PlayerState> {
       album: song.album || '未知专辑',
       duration: song.durationMs || (this.state.currentSong?.id === song.id && this.state.currentSong.source === song.source ? this.state.currentSong.duration : 0),
       cover: song.pictureUrl || getDefaultAvatar(song.id),
-      webUrl: song.webUrl || undefined,
+      webUrl: songWebUrl(song.source, song.id),
     }
     this.updateReplayGain(music.url || null, music.gain)
     this.applyGain(this.replayGainCoefficient ?? DEFAULT_GAIN_COEFFICIENT)
     this.setState({ currentSong: music, startedAtMs: data.startedAtMs })
-    const lyricContent = song.lyric || ''
     if (trackChanged || lyricContent !== this.lastLyricContent) {
       this.lastLyricContent = lyricContent
       lyricsStore.loadLrcLyrics(lyricContent)
@@ -215,8 +232,75 @@ class PlayerStore extends Store<PlayerState> {
     mediaSessionStore.updateMetadata(music)
   }
 
-  private applyQueue(data: QueueData) {
-    this.setState({ playlist: data.items.map(mapQueueItem) })
+  private applyQueue(snapshot: QueueSnapshot) {
+    if (snapshot.revision < this.queueRevision)
+      return
+    const items = sortQueueItems(snapshot.queue.items)
+    const localChecksum = queueChecksum(items)
+    if (localChecksum !== snapshot.queue.checksum)
+      console.error('全量队列 checksum 不一致，已以服务端快照为恢复基准')
+    this.queueRevision = snapshot.revision
+    this.queueItems = items
+    this.queueChecksumValue = snapshot.queue.checksum
+    this.queueInitialized = true
+    this.queueNeedsSync = false
+    this.setState({ playlist: items.map(mapQueueItem) })
+  }
+
+  private applyIncrementalQueue(change: QueueChange) {
+    if (change.revision <= this.queueRevision)
+      return
+    if (this.queueSyncing) {
+      this.pendingQueueChanges.push(change)
+      return
+    }
+    if (!this.queueInitialized) {
+      void this.syncQueue()
+      return
+    }
+    this.applyQueueOperation(change)
+    if (this.queueNeedsSync)
+      void this.syncQueue()
+  }
+
+  private applyQueueOperation(change: QueueChange) {
+    this.queueRevision = change.revision
+    this.queueItems = applyQueueChange(this.queueItems, change)
+    this.queueChecksumValue = queueChecksum(this.queueItems)
+    this.queueNeedsSync = this.queueChecksumValue !== change.checksum
+    this.setState({ playlist: this.queueItems.map(mapQueueItem) })
+  }
+
+  private async syncQueue() {
+    if (this.queueSyncing || !this.queueInitialized)
+      return
+    this.queueSyncing = true
+    const generation = this.queueGeneration
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const snapshot = await websocketStore.request('queue.get', {})
+        if (generation !== this.queueGeneration)
+          return
+        if (snapshot.revision < this.queueRevision)
+          continue
+        this.applyQueue(snapshot)
+        const pending = this.pendingQueueChanges.sort((left, right) => left.revision - right.revision)
+        this.pendingQueueChanges = []
+        for (const change of pending) {
+          if (change.revision > this.queueRevision)
+            this.applyQueueOperation(change)
+        }
+        if (!this.queueNeedsSync)
+          return
+      }
+    } catch (error) {
+      console.warn('队列增量校验后同步失败:', error instanceof Error ? error.message : error)
+    } finally {
+      if (generation === this.queueGeneration) {
+        this.queueSyncing = false
+        this.pendingQueueChanges = []
+      }
+    }
   }
 
   private updateReplayGain(url: string | null, gainDb?: number) {
@@ -490,6 +574,14 @@ class PlayerStore extends Store<PlayerState> {
 
   resetRoom() {
     this.interruptionRevision++
+    this.queueGeneration++
+    this.queueItems = []
+    this.queueRevision = -1
+    this.queueChecksumValue = queueChecksum([])
+    this.queueInitialized = false
+    this.queueSyncing = false
+    this.queueNeedsSync = false
+    this.pendingQueueChanges = []
     this.loadedAudioUrl = ''
     this.playbackResolution++
     this.playbackData = null

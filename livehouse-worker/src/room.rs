@@ -14,8 +14,8 @@ use uuid::Uuid;
 use crate::{
     model::{
         now_ms, ChatData, LikeResult, MembersData, PersistedRoom, PickResult, PlayMode,
-        PlaybackAnchor, PlaybackData, PlaybackStatus, QueueData, RoomInfo, RoomSnapshot,
-        SettingsData, SongRef, Track, User, VoteResult, CHAT_HISTORY_LIMIT,
+        PlaybackAnchor, PlaybackData, PlaybackStatus, QueueOperation, QueueSnapshot, RoomInfo,
+        RoomSnapshot, SettingsData, SongRef, Track, User, VoteResult, CHAT_HISTORY_LIMIT,
     },
     protocol::{event, ErrorCode, LivehouseError},
     store::StateStore,
@@ -40,11 +40,12 @@ pub struct Room {
 
 impl Room {
     fn new(
-        state: PersistedRoom,
+        mut state: PersistedRoom,
         node_id: String,
         store: Arc<dyn StateStore>,
         max_members: usize,
     ) -> Self {
+        state.normalize_queue();
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             id: state.id.clone(),
@@ -97,8 +98,16 @@ impl Room {
         }
     }
 
-    pub async fn queue(&self) -> QueueData {
-        self.state.read().await.queue()
+    pub async fn queue(&self) -> QueueSnapshot {
+        let state = self.state.read().await;
+        QueueSnapshot {
+            revision: state.revision,
+            queue: state.queue(),
+        }
+    }
+
+    pub async fn queue_checksum(&self) -> String {
+        self.state.read().await.queue_checksum.clone()
     }
 
     pub async fn playback(&self) -> PlaybackData {
@@ -196,9 +205,6 @@ impl Room {
         let result = self
             .mutate(move |state, _| {
                 state.population = population;
-                if state.owner.is_none() {
-                    state.owner = members.users.first().cloned();
-                }
                 Ok((
                     (),
                     vec![event(
@@ -249,10 +255,7 @@ impl Room {
         self.members.write().await.insert(member_id, user);
         let revision = self.state.read().await.revision.saturating_add(1);
         let members = self.members_data().await;
-        self.mutate(move |state, _| {
-            if state.owner.is_none() {
-                state.owner = members.users.first().cloned();
-            }
+        self.mutate(move |_state, _| {
             Ok((
                 members.clone(),
                 vec![event(
@@ -264,16 +267,16 @@ impl Room {
         .await
     }
 
-    pub async fn enqueue(&self, track: Track) -> Result<PickResult, LivehouseError> {
+    pub async fn enqueue(&self, mut track: Track) -> Result<PickResult, LivehouseError> {
         let result = PickResult {
-            id: track.playable.song.id.clone(),
-            name: track.playable.song.name.clone(),
-            artist: if track.playable.song.artist.is_empty() {
+            id: track.song.id.clone(),
+            name: track.song.name.clone(),
+            artist: if track.song.artist.is_empty() {
                 "unknown".to_owned()
             } else {
-                track.playable.song.artist.clone()
+                track.song.artist.clone()
             },
-            source: track.playable.song.source,
+            source: track.song.source,
         };
         let now = now_ms();
         self.mutate(move |state, revision| {
@@ -291,6 +294,8 @@ impl Room {
                     "已超过最大点歌数量10首，请稍后再试",
                 ));
             }
+            track.queued_at_ms = now;
+            let mut events = Vec::new();
             if starts_playing {
                 state.playback = PlaybackAnchor {
                     status: PlaybackStatus::Playing,
@@ -299,13 +304,18 @@ impl Room {
                 };
                 state.current = Some(track);
             } else {
+                let item = track.queue_item();
                 state.queue.push_back(track);
+                state.normalize_queue();
+                events.push(event(
+                    "queue.changed",
+                    json!({
+                        "revision": revision,
+                        "operation": QueueOperation::Add { item },
+                        "checksum": state.queue_checksum,
+                    }),
+                ));
             }
-            let queue = event(
-                "queue.changed",
-                json!({ "revision": revision, "queue": state.queue() }),
-            );
-            let mut events = vec![queue];
             if starts_playing {
                 events.push(event(
                     "playback.changed",
@@ -323,16 +333,23 @@ impl Room {
                 .queue
                 .iter()
                 .position(|track| {
-                    track.playable.song.id == reference.id
-                        && track.playable.song.source == reference.source
+                    track.song.id == reference.id && track.song.source == reference.source
                 })
                 .ok_or_else(|| LivehouseError::not_found("未找到要删除的音乐"))?;
             let removed = state.queue.remove(index).expect("queue index checked");
+            state.normalize_queue();
+            let operation = QueueOperation::Remove {
+                key: removed.song_ref(),
+            };
             Ok((
                 removed,
                 vec![event(
                     "queue.changed",
-                    json!({ "revision": revision, "queue": state.queue() }),
+                    json!({
+                        "revision": revision,
+                        "operation": operation,
+                        "checksum": state.queue_checksum,
+                    }),
                 )],
             ))
         })
@@ -345,26 +362,27 @@ impl Room {
                 .queue
                 .iter_mut()
                 .find(|track| {
-                    track.playable.song.id == reference.id
-                        && track.playable.song.source == reference.source
+                    track.song.id == reference.id && track.song.source == reference.source
                 })
                 .ok_or_else(|| LivehouseError::not_found("未找到对应音乐"))?;
             track.likes = track.likes.saturating_add(1);
+            let likes = track.likes;
             let result = LikeResult {
-                id: reference.id,
+                id: reference.id.clone(),
                 source: reference.source,
-                name: track.playable.song.name.clone(),
-                likes: track.likes,
+                name: track.song.name.clone(),
+                likes,
             };
-            state
-                .queue
-                .make_contiguous()
-                .sort_by(|left, right| right.likes.cmp(&left.likes));
+            state.normalize_queue();
             Ok((
                 result,
                 vec![event(
                     "queue.changed",
-                    json!({ "revision": revision, "queue": state.queue() }),
+                    json!({
+                        "revision": revision,
+                        "operation": QueueOperation::Like { key: reference, likes },
+                        "checksum": state.queue_checksum,
+                    }),
                 )],
             ))
         })
@@ -396,10 +414,16 @@ impl Room {
             };
             let mut events = Vec::new();
             if skipped {
-                events.push(event(
-                    "queue.changed",
-                    json!({ "revision": revision, "queue": state.queue() }),
-                ));
+                if let Some(current) = state.current.as_ref() {
+                    events.push(event(
+                        "queue.changed",
+                        json!({
+                            "revision": revision,
+                            "operation": QueueOperation::Remove { key: current.song_ref() },
+                            "checksum": state.queue_checksum,
+                        }),
+                    ));
+                }
                 events.push(event(
                     "playback.changed",
                     json!({ "revision": revision, "playback": state.playback_at(now) }),
@@ -464,19 +488,22 @@ impl Room {
             if !state.finish_expired(now) {
                 return Ok(((), Vec::new()));
             }
-            Ok((
-                (),
-                vec![
-                    event(
-                        "queue.changed",
-                        json!({ "revision": revision, "queue": state.queue() }),
-                    ),
-                    event(
-                        "playback.changed",
-                        json!({ "revision": revision, "playback": state.playback_at(now) }),
-                    ),
-                ],
-            ))
+            let mut events = Vec::new();
+            if let Some(current) = state.current.as_ref() {
+                events.push(event(
+                    "queue.changed",
+                    json!({
+                        "revision": revision,
+                        "operation": QueueOperation::Remove { key: current.song_ref() },
+                        "checksum": state.queue_checksum,
+                    }),
+                ));
+            }
+            events.push(event(
+                "playback.changed",
+                json!({ "revision": revision, "playback": state.playback_at(now) }),
+            ));
+            Ok(((), events))
         })
         .await
     }
@@ -711,7 +738,7 @@ mod tests {
     use std::collections::HashSet;
 
     use crate::{
-        model::{PlayableSong, Song, Source},
+        model::{Song, Source},
         store::MemoryStore,
     };
 
@@ -719,19 +746,16 @@ mod tests {
 
     fn track(id: &str) -> Track {
         Track {
-            playable: PlayableSong {
-                song: Song {
-                    id: id.to_owned(),
-                    source: Source::Qq,
-                    name: id.to_owned(),
-                    duration_ms: 60_000,
-                    ..Song::default()
-                },
-                url: format!("https://example.invalid/{id}"),
-                lyric: String::new(),
+            song: Song {
+                id: id.to_owned(),
+                source: Source::Qq,
+                name: id.to_owned(),
+                duration_ms: 60_000,
+                ..Song::default()
             },
             user: User::default(),
             likes: 0,
+            queued_at_ms: 0,
             voters: HashSet::new(),
         }
     }
@@ -758,8 +782,8 @@ mod tests {
         let (store, room) = room().await;
         room.enqueue(track("one")).await.unwrap();
         room.enqueue(track("two")).await.unwrap();
-        assert_eq!(room.queue().await.items.len(), 1);
-        assert_eq!(room.playback().await.song.unwrap().song.id, "one");
+        assert_eq!(room.queue().await.queue.items.len(), 1);
+        assert_eq!(room.playback().await.song.unwrap().id, "one");
         let saved = store.get_room("room").await.unwrap().unwrap();
         assert_eq!(saved.revision, 2);
         assert_eq!(saved.queue.len(), 1);

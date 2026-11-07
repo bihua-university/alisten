@@ -30,16 +30,18 @@ type handler struct {
 	music        MusicBackend
 	livehouse    *livehouseRPC.Client
 	debug        bool
-	resolveGroup flightGroup[uint64, PlayableSong]
-	resolveCache *ttlCache[uint64, PlayableSong]
+	resolveGroup flightGroup[uint64, ResolvedSong]
+	resolveCache *ttlCache[uint64, ResolvedSong]
 	resolveSeed  maphash.Seed
+	recommenders *recommenderStore
 }
 
 func NewHandler(musicBackend MusicBackend, livehouse *livehouseRPC.Client, debug bool) http.Handler {
 	h := &handler{
 		music: musicBackend, livehouse: livehouse, debug: debug,
-		resolveCache: newTTLCache[uint64, PlayableSong](5 * time.Second),
+		resolveCache: newTTLCache[uint64, ResolvedSong](5 * time.Second),
 		resolveSeed:  maphash.MakeSeed(),
+		recommenders: newRecommenderStore(),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/house/add", h.addRoom)
@@ -135,23 +137,23 @@ func (h *handler) pickMusic(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	track := Track{
-		Playable: PlayableSong{
+		Song: ProtocolSong{
 			ID: id, Source: request.Source,
 			Name:       song.Name,
 			Artist:     song.Artist,
 			Album:      song.Album,
 			DurationMS: max(song.Duration, 0),
 			PictureURL: song.PictureUrl,
-			WebURL:     song.WebUrl,
-			URL:        "",
-			Lyric:      song.Lyric,
 		},
-		User: user, Likes: 0, Voters: []string{},
+		User: user, Likes: 0,
 	}
 	room := RoomRequest{HouseID: request.HouseID, Password: request.Password}
 	var result PickResult
 	if !h.writeRPC(w, r, "queue.enqueue", room, track, &result) {
 		return
+	}
+	if request.Source == "netease" {
+		h.recommenders.room(request.HouseID).recordNeteasePick(id)
 	}
 	writeJSON(w, http.StatusOK, result)
 }
@@ -241,45 +243,52 @@ func (h *handler) recommendMusic(w http.ResponseWriter, r *http.Request) {
 	if !decodeRequest(w, r, &request) {
 		return
 	}
+	recommender := h.recommenders.room(request.HouseID)
+	recommender.mu.Lock()
+	defer recommender.mu.Unlock()
+
+	explicitID := request.ID != ""
 	id := request.ID
 	if id == "" {
 		room := RoomRequest{HouseID: request.HouseID, Password: request.Password}
-		var queue QueueData
-		if !h.writeRPC(w, r, "queue.get", room, struct{}{}, &queue) {
+		var playback struct {
+			Song *ProtocolSong `json:"song"`
+		}
+		if !h.writeRPC(w, r, "playback.get", room, struct{}{}, &playback) {
 			return
 		}
-		if queue.Current != nil && queue.Current.Song.Source == "netease" {
-			id = queue.Current.Song.ID
-		} else {
-			for _, item := range queue.Items {
-				if item.Song.Source == "netease" {
-					id = item.Song.ID
-					break
-				}
-			}
+		if playback.Song != nil && playback.Song.Source == "netease" {
+			id = playback.Song.ID
 		}
 	}
+
 	items := make([]ProtocolSong, 0)
-	if id != "" {
-		ids, err := h.music.Similar(r.Context(), id)
+	for _, seed := range recommender.seedCandidates(id, !explicitID) {
+		recommender.markSeen(seed)
+		ids, err := h.music.Similar(r.Context(), seed)
 		if err != nil {
 			h.writeProviderError(w, err)
 			return
 		}
-		for _, recommendedID := range ids {
+		for _, recommendedID := range recommender.filterNew(ids) {
 			song, err := h.music.Load(r.Context(), &pb.SongRequest{Source: "netease", Id: recommendedID, UseCache: true})
-			if err == nil && song != nil {
-				items = append(items, ProtocolSong{
-					ID:         recommendedID,
-					Source:     "netease",
-					Name:       song.Name,
-					Artist:     song.Artist,
-					Album:      song.Album,
-					DurationMS: max(song.Duration, 0),
-					PictureURL: song.PictureUrl,
-					WebURL:     song.WebUrl,
-				})
+			if err != nil || song == nil {
+				continue
 			}
+			recommender.markSeen(recommendedID)
+			items = append(items, ProtocolSong{
+				ID:         recommendedID,
+				Source:     "netease",
+				Name:       song.Name,
+				Artist:     song.Artist,
+				Album:      song.Album,
+				DurationMS: max(song.Duration, 0),
+				PictureURL: song.PictureUrl,
+				WebURL:     song.WebUrl,
+			})
+		}
+		if len(items) > 0 || explicitID {
+			break
 		}
 	}
 	writeJSON(w, http.StatusOK, ItemsResponse[ProtocolSong]{Items: items, TotalSize: int64(len(items))})
@@ -309,15 +318,15 @@ func (h *handler) resolveMusic(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, cached)
 		return
 	}
-	result, err := h.resolveGroup.do(r.Context(), key, func(ctx context.Context) (PlayableSong, error) {
+	result, err := h.resolveGroup.do(r.Context(), key, func(ctx context.Context) (ResolvedSong, error) {
 		if cached, ok := h.resolveCache.get(key); ok {
 			return cached, nil
 		}
 		song, err := h.music.Load(ctx, &pb.SongRequest{Source: request.Source, Id: request.ID, UseCache: false})
 		if err != nil || song == nil || song.Url == "" {
-			return PlayableSong{}, errors.New("无法获取最新播放地址")
+			return ResolvedSong{}, errors.New("无法获取最新播放地址")
 		}
-		resolved := PlayableSong{
+		resolved := ResolvedSong{
 			ID:         request.ID,
 			Source:     request.Source,
 			Name:       song.Name,

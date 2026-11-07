@@ -284,7 +284,11 @@ async fn execute(
                 client_time_ms: u64,
             }
             let ping: Ping = decode(data)?;
-            Ok(json!({ "clientTimeMs": ping.client_time_ms, "serverTimeMs": now_ms() }))
+            Ok(json!({
+                "clientTimeMs": ping.client_time_ms,
+                "serverTimeMs": now_ms(),
+                "queueChecksum": room.queue_checksum().await,
+            }))
         }
         "room.sync" => Ok(json!(room.snapshot().await)),
         "chat.send" => {
@@ -327,18 +331,18 @@ async fn execute(
                 ));
             }
             let track: Track = decode(data)?;
-            if track.playable.song.id.trim().is_empty() || track.playable.song.duration_ms == 0 {
+            if track.song.id.trim().is_empty() || track.song.duration_ms == 0 {
                 return Err(LivehouseError::invalid("准备好的歌曲数据不完整"));
             }
             let result = crate::model::PickResult {
-                id: track.playable.song.id.clone(),
-                name: track.playable.song.name.clone(),
-                artist: if track.playable.song.artist.is_empty() {
+                id: track.song.id.clone(),
+                name: track.song.name.clone(),
+                artist: if track.song.artist.is_empty() {
                     "unknown".to_owned()
                 } else {
-                    track.playable.song.artist.clone()
+                    track.song.artist.clone()
                 },
-                source: track.playable.song.source,
+                source: track.song.source,
             };
             room.enqueue(track).await?;
             Ok(json!(result))
@@ -348,14 +352,14 @@ async fn execute(
             if member_id.is_some() {
                 room.chat(
                     current_user.read().await.clone(),
-                    format!("删除音乐 {}", removed.playable.song.name),
+                    format!("删除音乐 {}", removed.song.name),
                 )
                 .await?;
             }
             Ok(json!({
-                "id": removed.playable.song.id,
-                "source": removed.playable.song.source,
-                "name": removed.playable.song.name,
+                "id": removed.song.id,
+                "source": removed.song.source,
+                "name": removed.song.name,
             }))
         }
         "queue.like" => Ok(json!(room.like(decode(data)?).await?)),

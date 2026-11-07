@@ -109,44 +109,41 @@ pub struct Song {
     pub duration_ms: u64,
     #[serde(default)]
     pub picture_url: String,
-    #[serde(default)]
-    pub web_url: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlayableSong {
-    #[serde(flatten)]
-    pub song: Song,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub lyric: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Track {
-    pub playable: PlayableSong,
+    pub song: Song,
     #[serde(default)]
     pub user: User,
     #[serde(default)]
     pub likes: u64,
     #[serde(default)]
+    pub queued_at_ms: u64,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub voters: HashSet<String>,
 }
 
 impl Track {
     pub fn queue_item(&self) -> QueueItem {
         QueueItem {
-            song: self.playable.song.clone(),
+            song: self.song.clone(),
             user: self.user.clone(),
             likes: self.likes,
+            queued_at_ms: self.queued_at_ms,
         }
     }
 
     pub fn key(&self) -> (&str, Source) {
-        (&self.playable.song.id, self.playable.song.source)
+        (&self.song.id, self.song.source)
+    }
+
+    pub fn song_ref(&self) -> SongRef {
+        SongRef {
+            id: self.song.id.clone(),
+            source: self.song.source,
+        }
     }
 }
 
@@ -156,15 +153,32 @@ pub struct QueueItem {
     pub song: Song,
     pub user: User,
     pub likes: u64,
+    #[serde(default)]
+    pub queued_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueData {
-    pub current: Option<QueueItem>,
     #[serde(default)]
     pub items: Vec<QueueItem>,
-    pub online_count: u64,
+    pub checksum: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSnapshot {
+    pub revision: u64,
+    pub queue: QueueData,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(tag = "type")]
+pub enum QueueOperation {
+    Add { item: QueueItem },
+    Remove { key: SongRef },
+    Like { key: SongRef, likes: u64 },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -199,7 +213,7 @@ impl PlaybackAnchor {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackData {
-    pub song: Option<PlayableSong>,
+    pub song: Option<Song>,
     pub user: Option<User>,
     pub status: PlaybackStatus,
     pub started_at_ms: u64,
@@ -267,9 +281,9 @@ pub struct PersistedRoom {
     #[serde(default)]
     pub population: u64,
     #[serde(default)]
-    pub owner: Option<User>,
-    #[serde(default)]
     pub queue: VecDeque<Track>,
+    #[serde(skip)]
+    pub queue_checksum: String,
     #[serde(default)]
     pub current: Option<Track>,
     #[serde(default)]
@@ -288,7 +302,7 @@ impl PersistedRoom {
         password: String,
         ultimate: bool,
     ) -> Self {
-        Self {
+        let mut room = Self {
             id,
             name,
             description,
@@ -297,13 +311,20 @@ impl PersistedRoom {
             created_at_ms: now_ms(),
             revision: 0,
             population: 0,
-            owner: None,
             queue: VecDeque::new(),
+            queue_checksum: String::new(),
             current: None,
             playback: PlaybackAnchor::default(),
             play_mode: PlayMode::Sequential,
             chat: VecDeque::new(),
-        }
+        };
+        room.normalize_queue();
+        room
+    }
+
+    pub fn normalize_queue(&mut self) {
+        crate::queue::sort_tracks(&mut self.queue);
+        self.queue_checksum = crate::queue::checksum_tracks(&self.queue);
     }
 
     pub fn info(&self) -> RoomInfo {
@@ -320,9 +341,8 @@ impl PersistedRoom {
 
     pub fn queue(&self) -> QueueData {
         QueueData {
-            current: self.current.as_ref().map(Track::queue_item),
             items: self.queue.iter().map(Track::queue_item).collect(),
-            online_count: self.population,
+            checksum: self.queue_checksum.clone(),
         }
     }
 
@@ -330,10 +350,10 @@ impl PersistedRoom {
         let duration = self
             .current
             .as_ref()
-            .map(|track| track.playable.song.duration_ms)
+            .map(|track| track.song.duration_ms)
             .unwrap_or_default();
         PlaybackData {
-            song: self.current.as_ref().map(|track| track.playable.clone()),
+            song: self.current.as_ref().map(|track| track.song.clone()),
             user: self.current.as_ref().map(|track| track.user.clone()),
             status: self.playback.status,
             started_at_ms: self.playback.started_at_ms,
@@ -352,7 +372,7 @@ impl PersistedRoom {
         let end = self
             .playback
             .started_at_ms
-            .saturating_add(current.playable.song.duration_ms)
+            .saturating_add(current.song.duration_ms)
             .saturating_sub(self.playback.position_ms);
         if now < end {
             return false;
@@ -378,6 +398,7 @@ impl PersistedRoom {
             position_ms: 0,
         };
         self.current = Some(next);
+        self.normalize_queue();
     }
 
     fn vote_clear(&mut self) {
@@ -409,7 +430,7 @@ pub struct PickResult {
     pub source: Source,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SongRef {
     pub id: String,
@@ -439,16 +460,14 @@ mod tests {
 
     fn track(id: &str, duration_ms: u64) -> Track {
         Track {
-            playable: PlayableSong {
-                song: Song {
-                    id: id.to_owned(),
-                    duration_ms,
-                    ..Song::default()
-                },
-                ..PlayableSong::default()
+            song: Song {
+                id: id.to_owned(),
+                duration_ms,
+                ..Song::default()
             },
             user: User::default(),
             likes: 0,
+            queued_at_ms: 0,
             voters: HashSet::new(),
         }
     }
@@ -491,7 +510,7 @@ mod tests {
             position_ms: 0,
         };
         assert!(room.finish_expired(1_200));
-        assert_eq!(room.current.unwrap().playable.song.id, "two");
+        assert_eq!(room.current.unwrap().song.id, "two");
         assert_eq!(room.playback.started_at_ms, 1_400);
         assert!(room.queue.is_empty());
     }

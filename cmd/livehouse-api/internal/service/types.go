@@ -54,10 +54,10 @@ type ProtocolSong struct {
 	Album      string `json:"album"`
 	DurationMS int64  `json:"durationMs"`
 	PictureURL string `json:"pictureUrl"`
-	WebURL     string `json:"webUrl"`
+	WebURL     string `json:"webUrl,omitempty"`
 }
 
-type PlayableSong struct {
+type ResolvedSong struct {
 	ID         string   `json:"id"`
 	Source     string   `json:"source"`
 	Name       string   `json:"name"`
@@ -65,28 +65,17 @@ type PlayableSong struct {
 	Album      string   `json:"album"`
 	DurationMS int64    `json:"durationMs"`
 	PictureURL string   `json:"pictureUrl"`
-	WebURL     string   `json:"webUrl"`
-	URL        string   `json:"url"`
-	Lyric      string   `json:"lyric"`
+	WebURL     string   `json:"webUrl,omitempty"`
+	URL        string   `json:"url,omitempty"`
+	Lyric      string   `json:"lyric,omitempty"`
 	Gain       *float64 `json:"gain,omitempty"` // dB, nil when unavailable
 }
 
 type Track struct {
-	Playable PlayableSong `json:"playable"`
-	User     ProtocolUser `json:"user"`
-	Likes    uint64       `json:"likes"`
-	Voters   []string     `json:"voters"`
-}
-
-type QueueItem struct {
-	Song  ProtocolSong `json:"song"`
-	User  ProtocolUser `json:"user"`
-	Likes int          `json:"likes"`
-}
-
-type QueueData struct {
-	Current *QueueItem  `json:"current"`
-	Items   []QueueItem `json:"items"`
+	Song   ProtocolSong `json:"song"`
+	User   ProtocolUser `json:"user"`
+	Likes  uint64       `json:"likes"`
+	Voters []string     `json:"voters,omitempty"`
 }
 
 type PickRequest struct {

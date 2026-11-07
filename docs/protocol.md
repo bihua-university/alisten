@@ -30,13 +30,13 @@ livehouse 是唯一的房间状态持有者。浏览器只通过 gateway 的 `/w
 
 | type | 请求 data | 成功响应 data |
 | --- | --- | --- |
-| `clock.ping` | `{ clientTimeMs }` | `{ clientTimeMs, serverTimeMs }` |
+| `clock.ping` | `{ clientTimeMs }` | `{ clientTimeMs, serverTimeMs, queueChecksum }` |
 | `room.sync` | `{}` | 完整 `RoomSnapshot` |
 | `chat.send` | `{ content }` | `{}` |
 | `member.update` | `{ name, email, clientTimeMs }` | `{ user, clientTimeMs, serverTimeMs }` |
 | `queue.remove` | `{ source, id }` | `{ source, id, name }` |
 | `queue.like` | `{ source, id }` | `{ source, id, name, likes }` |
-| `queue.get` | `{}` | `QueueData` |
+| `queue.get` | `{}` | `{ revision, queue: QueueData }` |
 | `playback.skipVote` | `{}` | `{ currentVotes, requiredVotes, skipped }` |
 | `playback.get` | `{}` | `PlaybackData` |
 | `settings.get` | `{}` | `{ playMode }` |
@@ -53,7 +53,7 @@ livehouse 是唯一的房间状态持有者。浏览器只通过 gateway 的 `/w
 {
   "revision": 12,
   "room": { "id": "room-id", "name": "听歌房", "desc": "", "population": 1, "createTime": 123, "needPwd": false, "ultimate": false },
-  "queue": { "current": null, "items": [], "onlineCount": 1 },
+  "queue": { "items": [], "checksum": "4b95f515" },
   "playback": { "song": null, "user": null, "status": "stopped", "startedAtMs": 0, "positionMs": 0, "serverTimeMs": 456 },
   "members": { "users": [], "onlineCount": 1 },
   "settings": { "playMode": "sequential" },
@@ -67,7 +67,7 @@ livehouse 是唯一的房间状态持有者。浏览器只通过 gateway 的 `/w
 | event | data |
 | --- | --- |
 | `room.snapshot` | 完整 `RoomSnapshot` |
-| `queue.changed` | `{ revision, queue: QueueData }` |
+| `queue.changed` | `{ revision, operation, checksum }`；`operation` 为 `add/remove/like` 增量 |
 | `playback.changed` | `{ revision, playback: PlaybackData }` |
 | `members.changed` | `{ revision, members: MembersData }` |
 | `settings.changed` | `{ revision, settings: SettingsData }` |
@@ -75,6 +75,8 @@ livehouse 是唯一的房间状态持有者。浏览器只通过 gateway 的 `/w
 | `sync.required` | `{ reason }`，广播落后或需要全量恢复 |
 | `room.closed` | `{ reason, message }`，租约失效或房间关闭 |
 | `protocol.error` | `{ code, message }` |
+
+队列只包含待播 `items`，当前歌曲由 `playback` 独立提供。`QueueItem.queuedAtMs` 在入队时由 worker 写入；worker 与客户端统一按 `likes` 降序、`queuedAtMs` 升序、`source/id` 升序排序。`add` 携带完整新增项，`remove` 只携带歌曲引用，`like` 只携带歌曲引用和最新点赞数。checksum 使用排序后队列的 `source/id/likes/queuedAtMs` 计算 32 位 FNV-1a，以 8 位十六进制字符串传输；worker 在队列变更时更新缓存，`clock.ping` 只读取缓存。客户端应用增量或收到心跳后校验不一致时，通过 `queue.get` 获取最新完整队列，单飞恢复并缓存同步期间的新增量。
 
 `PlaybackData` 使用可推导锚点。`startedAtMs` 是服务器开始时间，`positionMs` 是根据服务器时间推导并截断到时长的进度。只在播放变更和重连快照时发送完整歌曲数据；轻量 `clock.ping` 用于时钟校准，不周期广播完整播放状态。节点恢复时自动跳过已经结束的曲目。
 
@@ -84,7 +86,7 @@ Go `livehouse-api` 使用 `POST /rpc`，可配置 `Authorization: Bearer <INTERN
 
 响应为 `{ "version": 2, "data": ... }`，错误沿用 HTTP 状态码与 `{ "error": "..." }`。支持 `room.create`、`room.ensure`、`room.enter`、`room.list` 及房间操作，但不暴露给 gateway 外部客户端。
 
-`queue.enqueue` 只允许内部 RPC 调用。livehouse-api 提交歌曲元数据，worker 不调用音乐提供方，也不保存点歌时的播放 URL 或响度系数：
+`queue.enqueue` 只允许内部 RPC 调用。livehouse-api 只提交展示与排序需要的歌曲元数据；播放 URL、歌词、网页链接和空投票列表不进入点歌 RPC，worker 也不保存这些字段：
 
 ```json
 {
@@ -92,13 +94,12 @@ Go `livehouse-api` 使用 `POST /rpc`，可配置 `Authorization: Bearer <INTERN
   "roomId": "room-id",
   "password": "",
   "data": {
-    "playable": {
+    "song": {
       "id": "123", "source": "qq", "name": "歌曲", "artist": "歌手", "album": "专辑",
-      "durationMs": 180000, "pictureUrl": "", "webUrl": "", "url": "", "lyric": ""
+      "durationMs": 180000, "pictureUrl": ""
     },
     "user": { "name": "API", "emailHash": "" },
-    "likes": 0,
-    "voters": []
+    "likes": 0
   }
 }
 ```
@@ -107,9 +108,9 @@ Go `livehouse-api` 使用 `POST /rpc`，可配置 `Authorization: Bearer <INTERN
 
 ## HTTP 边界
 
-`/api/house/*` 与 `/api/music/*` 由 Go `livehouse-api` 提供。搜索和歌单接口返回 `{ items, totalSize }`，歌曲字段与协议 DTO 一致。`POST /api/music/recommend` 可带当前网易云歌曲 `id`，未提供时通过 RPC 从队列选择种子。点歌通过 HTTP 入队，广播仍由 worker 推送。
+`/api/house/*` 与 `/api/music/*` 由 Go `livehouse-api` 提供。搜索和歌单接口返回 `{ items, totalSize }`，歌曲字段与协议 DTO 一致。`POST /api/music/recommend` 可带当前网易云歌曲 `id`，未提供时先通过 `playback.get` 选择当前歌曲，再按需使用 livehouse-api 房间级 recommender 的最近点歌种子。每个房间保留 16 条种子历史及 128 条推荐去重记录，不再调用 `queue.get`。点歌通过 HTTP 入队，广播仍由 worker 推送。
 
-`POST /api/music/resolve` 接收 `{ source, id }`，使用 `UseCache: false` 获取最新播放 URL。前端在新播放锚点或音频 URL 失效时调用。相同 `(source,id)` 的并发请求由泛型 singleflight 合并，使用 `maphash` 生成 64 位 key；成功结果由 `RWMutex` TTL cache 保存 5 秒，到期后台删除，失败不缓存。响应可携带网易云提供的 `gain`（dB，含有效值 0），前端优先按 `10 ** (gain / 20)` 转换为音量系数；缺失时读取音频 ReplayGain 标签，再回退到默认系数 0.6。增益立即生效，并与用户音量相乘，最终音量上限为 1。worker 与前端均不依赖 loudness。
+`POST /api/music/resolve` 接收 `{ source, id }`，使用 `UseCache: false` 获取最新播放 URL，并同时返回前端所需歌词；歌词不再通过点歌 RPC、Redis 或播放 WS 重复传输。前端在新播放锚点或音频 URL 失效时调用。相同 `(source,id)` 的并发请求由泛型 singleflight 合并，使用 `maphash` 生成 64 位 key；成功结果由 `RWMutex` TTL cache 保存 5 秒，到期后台删除，失败不缓存。响应可携带网易云提供的 `gain`（dB，含有效值 0），前端优先按 `10 ** (gain / 20)` 转换为音量系数；缺失时读取音频 ReplayGain 标签，再回退到默认系数 0.6。增益立即生效，并与用户音量相乘，最终音量上限为 1。worker 与前端均不依赖 loudness。
 
 ## 验证
 

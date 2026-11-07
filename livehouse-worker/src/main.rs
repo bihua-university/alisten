@@ -1,6 +1,7 @@
 mod api;
 mod model;
 mod protocol;
+mod queue;
 mod room;
 mod store;
 

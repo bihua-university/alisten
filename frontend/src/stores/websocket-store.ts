@@ -172,7 +172,7 @@ class WebSocketStore extends Store<WebSocketState> {
       this.revisions.set(domain, snapshot.revision)
     this.seedClockOffset(snapshot.serverTimeMs)
     roomStore.updateRoomInfo(snapshot.room)
-    this.emit('queue.updated', snapshot.queue)
+    this.emit('queue.updated', { revision: snapshot.revision, queue: snapshot.queue })
     this.emit('playback.updated', snapshot.playback)
     this.emit('members.updated', snapshot.members)
     this.emit('settings.updated', snapshot.settings)
@@ -185,7 +185,7 @@ class WebSocketStore extends Store<WebSocketState> {
         break
       case 'queue.changed':
         if (this.acceptRevision('queue', message.data.revision))
-          this.emit('queue.updated', message.data.queue)
+          this.emit('queue.patched', message.data)
         break
       case 'playback.changed':
         if (this.acceptRevision('playback', message.data.revision)) {
@@ -448,6 +448,7 @@ class WebSocketStore extends Store<WebSocketState> {
     try {
       const res = await this.request('clock.ping', { clientTimeMs: c0 }, HEARTBEAT_TIMEOUT)
       this.recordClockSample(c0, Date.now(), res.serverTimeMs)
+      this.emit('queue.verify', res.queueChecksum)
     } catch {
       // 心跳失败仅清理 pending，不触发重连
     }
