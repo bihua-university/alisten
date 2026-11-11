@@ -6,20 +6,19 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"os"
 	"strings"
 )
 
 type Client struct {
 	baseURL string
+	token   string
 	http    *http.Client
 }
 
 type request struct {
-	Type     string `json:"type"`
-	RoomID   string `json:"roomId,omitempty"`
-	Password string `json:"password,omitempty"`
-	Data     any    `json:"data"`
+	Type   string `json:"type"`
+	RoomID string `json:"roomId,omitempty"`
+	Data   any    `json:"data"`
 }
 
 type Error struct {
@@ -29,15 +28,15 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Message }
 
-func New(baseURL string, client *http.Client) *Client {
+func New(baseURL, token string, client *http.Client) *Client {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return &Client{baseURL: strings.TrimRight(baseURL, "/"), http: client}
+	return &Client{baseURL: strings.TrimRight(baseURL, "/"), token: strings.TrimSpace(token), http: client}
 }
 
-func (c *Client) Call(ctx context.Context, operation, roomID, password string, data any, target any) error {
-	body, err := json.Marshal(request{Type: operation, RoomID: roomID, Password: password, Data: data})
+func (c *Client) Call(ctx context.Context, operation, roomID, credential string, data any, target any) error {
+	body, err := json.Marshal(request{Type: operation, RoomID: roomID, Data: data})
 	if err != nil {
 		return err
 	}
@@ -46,8 +45,11 @@ func (c *Client) Call(ctx context.Context, operation, roomID, password string, d
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if token := strings.TrimSpace(os.Getenv("INTERNAL_API_TOKEN")); token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if credential != "" {
+		req.Header.Set("X-Alisten-Credential", credential)
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	response, err := c.http.Do(req)
 	if err != nil {

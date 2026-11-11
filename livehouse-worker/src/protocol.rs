@@ -16,6 +16,8 @@ pub enum ErrorCode {
     InvalidArgument,
     NotFound,
     Unauthorized,
+    Unauthenticated,
+    Forbidden,
     RateLimited,
     Conflict,
     ProviderError,
@@ -58,7 +60,8 @@ impl LivehouseError {
     pub fn status_code(&self) -> StatusCode {
         match self.code {
             ErrorCode::NotFound => StatusCode::NOT_FOUND,
-            ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
+            ErrorCode::Unauthorized | ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
+            ErrorCode::Forbidden => StatusCode::FORBIDDEN,
             ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::Conflict => StatusCode::CONFLICT,
             ErrorCode::ProviderError | ErrorCode::Unavailable | ErrorCode::LeaseLost => {

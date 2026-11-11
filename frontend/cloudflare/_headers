@@ -7,6 +7,10 @@
 /manifest.webmanifest
   Cache-Control: no-cache
 
+/invite/*
+  Referrer-Policy: no-referrer
+  Cache-Control: no-cache
+
 /*.wasm
   Content-Type: application/wasm
 

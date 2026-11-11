@@ -41,6 +41,12 @@ export async function navigateApp(url: URL) {
     currentLocation = url
 }
 
+export async function replaceLocation(url: URL) {
+  currentLocation = url
+  if (platform.os === 'web' && host.available())
+    await host.call('app.history', { url: url.href })
+}
+
 export async function shareRoom(title: string, url: string) {
   if (platform.os === 'web' && host.available())
     return await host.call('app.share', { title, text: '来和我一起听歌吧！', url }) as string

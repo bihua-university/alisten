@@ -12,12 +12,16 @@ export async function setEnvironment(next: Environment) {
     throw new Error('未知环境')
   if (next === getEnvironment())
     return
-  const { websocketStore } = await import('@/stores/websocket-store')
+  const [{ websocketStore }, { authStore }] = await Promise.all([
+    import('@/stores/websocket-store'),
+    import('@/stores/auth-store'),
+  ])
   websocketStore.disconnect()
+  authStore.clear()
   localStorage.removeItem('alisten_last_joined_room')
   localStorage.removeItem('alisten_last_joined_room-canary')
   const url = getLocation()
-  for (const key of ['houseId', 'houseid', 'HOUSEID', 'housePwd', 'housepwd', 'HOUSEPWD'])
+  for (const key of ['houseId', 'houseid', 'HOUSEID'])
     url.searchParams.delete(key)
   if (next === 'canary')
     url.searchParams.set('env', 'canary')

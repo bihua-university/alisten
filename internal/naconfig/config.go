@@ -4,6 +4,7 @@ package naconfig
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -34,14 +35,27 @@ type Config[T any] struct {
 
 // Json declares a JSON configuration without performing I/O.
 func Json[T any](dataID string) *Config[T] {
-	return &Config[T]{
-		dataID: dataID,
-		decode: func(data []byte) (T, error) {
-			var value T
-			err := json.Unmarshal(data, &value)
-			return value, err
-		},
+	config := &Config[T]{dataID: dataID}
+	config.decode = func(data []byte) (T, error) {
+		var value T
+		err := json.Unmarshal(data, &value)
+		return value, err
 	}
+	return config
+}
+
+// JsonWithDefaults declares a JSON configuration whose absent fields keep the
+// provided defaults. The snapshot starts as the defaults and stays usable when
+// the data ID or Nacos itself is unavailable; Refresh reports those failures.
+func JsonWithDefaults[T any](dataID string, defaults T) *Config[T] {
+	config := Json[T](dataID)
+	config.decode = func(data []byte) (T, error) {
+		value := defaults
+		err := json.Unmarshal(data, &value)
+		return value, err
+	}
+	config.value.Store(&snapshot[T]{value: defaults, expiresAt: time.Now().Add(refreshTTL)})
+	return config
 }
 
 // Get returns a fresh snapshot, synchronously refreshing an expired one on demand.
@@ -82,6 +96,9 @@ func fresh[T any](current *snapshot[T]) bool {
 	return current != nil && time.Now().Before(current.expiresAt)
 }
 
+// ErrDecode reports that a published Nacos document could not be decoded.
+var ErrDecode = errors.New("naconfig: decode")
+
 func (c *Config[T]) refreshLocked(ctx context.Context) error {
 	reply, err := nacos.GetConfig(ctx, &pb.ConfigRequest{DataId: c.dataID})
 	if err != nil {
@@ -89,7 +106,7 @@ func (c *Config[T]) refreshLocked(ctx context.Context) error {
 	}
 	value, err := c.decode([]byte(reply.Content))
 	if err != nil {
-		return fmt.Errorf("naconfig decode %s: %w", c.dataID, err)
+		return fmt.Errorf("naconfig decode %s: %w: %v", c.dataID, ErrDecode, err)
 	}
 	c.value.Store(&snapshot[T]{value: value, expiresAt: time.Now().Add(refreshTTL)})
 	return nil

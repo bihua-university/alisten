@@ -76,7 +76,7 @@ export function ChatPanel(props: { onClose?: () => void }) {
                   <Text style={[font(-4), { color: muted }]}>{`${users().length} 人`}</Text>
                 </View>
                 <Scroll style={{ maxHeight: 280 }} contentStyle={{ gap: 2 }}>
-                  <Each of={users()} key={user => `${user.name}:${user.emailHash || user.avatar}`}>
+                  <Each of={users()} key={user => `${user.memberId ?? user.name}:${user.avatar}`}>
                     {user => (
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 8, paddingVertical: 6, borderRadius: 8 }}>
                         <Artwork src={user().avatar} title={user().name} size={28} radius={14} />

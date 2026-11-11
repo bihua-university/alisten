@@ -1,20 +1,22 @@
 ## 同频（Alisten）
 
-一个音乐播放和房间管理系统，支持从网易云音乐、QQ音乐等平台获取音乐。
+一个音乐播放和房间管理系统，支持从网易云音乐、QQ音乐等平台获取音乐。房间支持公开游客访问，以及基于账号和限时邀请的私有访问。
 
 ## 仓库结构
 
-本仓库是 Rust gateway/livehouse-worker + Go livehouse-api/musichub + NSH 前端的 monorepo：
-
 | 路径 | 内容 |
 | --- | --- |
-| `gateway/` | Pingora 接入网关：Nacos 发现、HTTP 代理、基于 Redis 归属的 WebSocket 转发 |
-| `livehouse-worker/` | Tower/Hyper Rust 房间节点：队列、成员、聊天、播放同步、Redis 持久化与租约 fencing |
-| `crates/nacos-client/` | Rust 服务共用的轻量 Nacos client |
-| `cmd/livehouse-api` | Go HTTP 服务：房间列表、点歌准备、搜索与推荐，不持有房间状态 |
+| `gateway/` | Pingora 接入网关：Nacos 发现、HTTP 路由、基于 Redis 归属的 WebSocket 转发 |
+| `livehouse-worker/` | Rust 房间节点：首帧认证、策略缓存、队列、成员、聊天、播放同步、Redis 运行时与租约 fencing |
+| `cmd/livehouse-user` | Go 用户服务：账号、登录会话、用户资料、JWT 签名与 JWKS，使用 SQLite |
+| `cmd/livehouse-api` | Go 房间与音乐 API：房间、成员、角色、日更房间码、权限策略、点歌、搜索、推荐与播放地址解析，使用 PostgreSQL |
 | `cmd/musichub` | 音乐平台服务：曲库查询、播放链接、响度分析 |
+| `crates/nacos-client/` | Rust 服务共用的轻量 Nacos client |
 | `frontend/` | Native Shell（NSH）+ TypeScript，共享 Web 与 Android 实现 |
-| `internal/` | Go 共享包：`rpc/livehouse` worker client、鉴权与 Nacos 等；HTTP handler 位于 `cmd/livehouse-api/internal/service` |
+| `internal/auth` | 共享鉴权包：Claims、Bearer、近期认证、远程 JWKS 与令牌验证，供 livehouse-user 和 livehouse-api 使用 |
+| `internal/acl` | 独立角色权限库：可见性、角色解析和权限矩阵，不包含 HTTP、数据库或业务 API |
+| `internal/httpx` | 共用 HTTP 组件：静态段优先的路由树、JSON 编解码、CORS、panic 恢复、客户端 IP 与 `x/time/rate` 限流，供 user 与 api 服务复用 |
+| `internal/` | 其他 Go 共享包：worker RPC、Nacos 等 |
 | `docs/` | 设计与协议说明 |
 
 前端独立构建为静态站点，Go 服务不托管页面。
@@ -24,110 +26,163 @@
 ```text
 浏览器 ── HTTP/WS ─▶ gateway :8080/:443
                        │
-              /api/*   │     /ws（按 roomId 查询 Redis 归属）
-                       ▼                         ▼
-               livehouse-api :8081 ◀── /rpc ── livehouse-worker :8082
-                       │                              │  心跳、归属、房间锚点
-                       │                              ▼
-                       │                           Redis
-                       └──────────────▶ musichub :9090
+          /api/user/*  ├──────────────▶ livehouse-user :8083 ── 用户/会话/JWT/JWKS
+          /api/house/* ├──────┐        livehouse-api :8081 ──── 房间/成员/权限/音乐
+          /api/house/codes/*   ├──────────────▶   │
+          /api/music/* ├──────┘                │ 拉取策略/失效
+          /ws          │                       ▼
+                       └────────────▶ livehouse-worker :8082 ◀── /rpc + 凭证
+                                              │
+                                              ▼
+                                            Redis
 ```
 
-livehouse-worker 是唯一房间状态持有者。节点只在状态变更时持久化播放锚点，使用租约和 revision 条件写入防止双主与迟到写；节点恢复后从锚点推导进度并跳过已结束歌曲。gateway 通过 Redis 节点心跳和 `room -> node` 归属表转发，不保存房间状态，并直接拒绝外部 `/rpc` 与 `/internal/*`。
+`livehouse-user` 只负责用户、登录会话和令牌（SQLite），不处理房间。`livehouse-api` 是房间元数据、成员、日更房间码和权限策略的事实来源（PostgreSQL），通过用户服务的 JWKS 验证账号令牌，并通过 `POST /internal/users/lookup` 获取成员资料。worker 持有队列、播放、聊天与在线会话，只缓存房间策略。gateway 不判断房间权限，并直接拒绝外部 `/rpc` 与 `/internal/*`。
 
-livehouse-api 提供外部 `/api` HTTP 接口。房间相关请求统一转换为 worker 的内部 `POST /rpc`；音乐搜索、歌单、推荐以及点歌的播放地址和响度准备都在 Go 侧完成。worker 仅提供 `/ws`、内部 `/rpc` 和健康检查，不依赖音乐提供方。
+WebSocket URL 只包含 `roomId`（以及可选环境参数），不再包含密码或 access token。连接后第一帧必须是 `session.authenticate`；成功后才返回 `room.snapshot`。详见 [protocol v2](docs/protocol.md)。
 
 ## Config
 
-livehouse-api、musichub 与 gateway 使用 `NACOS_SERVER_ADDR`，格式为 `http(s)://[user:password@]host:8848[/nacos]?namespace=...`。worker 的节点发现与房间归属只使用 Redis。
+`NACOS_SERVER_ADDR` 是 livehouse-user、livehouse-api、musichub 与 gateway 的引导配置（支持 `?namespace=canary` 与 URL 内嵌账号密码）。worker 的节点发现与房间归属只使用 Redis。
 
-```bash
-export NACOS_SERVER_ADDR='http://127.0.0.1:8848'
-export LIVEHOUSE_API_CONFIG='livehouse-api.json'
-export MUSICHUB_CONFIG='musichub.json'
-export REDIS_URL='redis://127.0.0.1:6379'
-```
+livehouse-user 与 livehouse-api 的其余设置都来自同一个 Nacos 文档 `livehouse.json`，启动时读取一次（修改后需重启）。除 `api.databaseUrl` 外每个字段都有内置默认值，文档未发布时服务仍会启动并使用默认值；文档格式错误会直接启动失败，避免线上静默使用默认值。livehouse-user 使用 SQLite，livehouse-api 使用 PostgreSQL。
 
-主要环境变量：
+### livehouse.json
 
-| 变量 | 默认值 | 说明 |
+| 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `PORT` | gateway `8080`、livehouse-api `8081`、musichub `9090` | 各服务监听端口 |
-| `LIVEHOUSE_ADDR` | `127.0.0.1:8082` | worker 监听地址，同时写入 Redis 心跳供 gateway 和 RPC 连接 |
-| `LIVEHOUSE_API` | `http://127.0.0.1:8082` | livehouse-api 的 worker RPC 入口；实际节点由 Redis 归属表决定并自动转发 |
-| `REDIS_URL` | `redis://127.0.0.1:6379` | gateway 与 worker 共用的 Redis |
-| `LIVEHOUSE_REDIS_PREFIX` | `livehouse` | Redis key 前缀，环境间需隔离 |
-| `LIVEHOUSE_MAX_MEMBERS` | `100` | 单房间成员上限 |
-| `LIVEHOUSE_NODE_ID` | 随机 UUID | worker 节点 ID |
-| `INTERNAL_API_TOKEN` | 空 | 内部 `/rpc` Bearer Token，生产环境应设置 |
-| `LIVEHOUSE_API_NAME` | `livehouse-api` | gateway 的 Nacos 服务名 |
-| `CANARY_NACOS_NAMESPACE` | 空 | Canary namespace；同时需使用隔离的 Redis 前缀 |
-| `RUST_LOG` / `DEBUG` | — | Rust / Go 日志配置 |
-
-`LIVEHOUSE_API_CONFIG` 和 `MUSICHUB_CONFIG` 是 Nacos Data ID。livehouse-api 启动时将配置中的持久化房间通过 `room.ensure` 注册到 Redis，不覆盖已有队列。
-
-## API 接口
-
-外部接口统一使用 `/api` 前缀，WebSocket `/ws` 使用 [protocol v2](docs/protocol.md)。只保留以下 HTTP 接口：
-
-| 方法 | 路径 | 用途 |
-| --- | --- | --- |
-| `POST` | `/api/house/add` | 创建房间 |
-| `GET` / `POST` | `/api/house/search` | 搜索房间 |
-| `POST` | `/api/music/pick` | 准备并入队歌曲 |
-| `POST` | `/api/music/search` | 搜索歌曲或读取歌单歌曲 |
-| `POST` | `/api/music/searchsonglist` | 搜索歌单 |
-| `POST` | `/api/music/recommend` | 获取推荐 |
-| `POST` | `/api/music/resolve` | 获取最新播放 URL；同 key 请求合并并缓存 5 秒 |
-
-搜索、推荐和点歌不需要建立 WebSocket。旧的播放、队列、点赞、投票、设置和成员 HTTP 适配已删除；这些实时操作只通过 `/ws` 或内部 RPC 完成。
-
-### 点歌
+| `user.database` | `/data/alisten.db` | livehouse-user 的 SQLite 文件路径 |
+| `api.databaseUrl` | 必填 | livehouse-api 的 PostgreSQL DSN |
+| `corsOrigins` | `[]` | 跨源 allowlist；同源部署可留空 |
+| `auth.issuer` | `urn:alisten:prod` | JWT issuer；canary 使用独立 issuer |
+| `auth.audience` | `alisten-api` | JWT audience |
+| `auth.accessTtlSeconds` | `3600` | access token 有效期 |
+| `user.refreshCookieName` | `__Secure-alisten_refresh` | HttpOnly refresh cookie；canary 应使用不同名字 |
+| `user.activeKid` | 密钥环首个 key | 当前签名 kid |
+| `api.workerUrl` | `http://127.0.0.1:8082` | livehouse-api 的 worker `/rpc` 入口 |
+| `api.publicBaseUrl` | 空 | 房间码邀请链接前缀；为空时返回相对链接，生产应设置 |
+| `api.musichubNamespace` | 空 | 跨 namespace 发现 musichub；为空时使用 `NACOS_SERVER_ADDR` 的 namespace |
+| `api.debug` | `false` | debug 日志与响应 |
+| `api.rooms` | `[]` | 启动时播种的公开 `system:config` 持久房间 |
 
 ```json
 {
-  "houseId": "房间ID",
-  "password": "房间密码",
-  "id": "音乐ID（可选）",
-  "name": "音乐名称",
-  "source": "netease"
+  "user": { "database": "/data/alisten.db", "refreshCookieName": "__Secure-alisten_refresh", "activeKid": "2026-11" },
+  "api": {
+    "databaseUrl": "postgres://alisten:alisten@postgres:5432/alisten?sslmode=disable",
+    "workerUrl": "http://livehouse-worker.alisten.svc.cluster.local:8082",
+    "publicBaseUrl": "https://bihua-alisten-api.ggemo.com",
+    "rooms": [{ "id": "<room-id>", "name": "BHU 听歌房", "desc": "BHU 听歌房" }]
+  },
+  "corsOrigins": ["https://bihua-alisten-api.ggemo.com"],
+  "auth": { "issuer": "urn:alisten:prod", "audience": "alisten-api", "accessTtlSeconds": 3600 }
 }
 ```
 
-`source` 支持 `netease`、`qq`、`kuwo`；`id` 与 `name` 至少提供一个。成功返回 `{ "name", "artist", "id", "source" }`，错误返回 `{ "error" }`。搜索与推荐返回 `{ "items", "totalSize" }`，字段与协议 DTO 一致。
+`api.rooms` 只使用 `id`、`name`、`desc`，播种的房间固定为公开并允许游客；旧配置里的房间密码字段已废弃。旧 `ROOMS_CONFIG` / `LIVEHOUSE_API_CONFIG` 文档中的 `persist` 数组对应 `api.rooms`。
+
+### 环境变量
+
+livehouse-user 额外读取两个环境变量：
+
+| 变量 | 说明 |
+| --- | --- |
+| `AUTH_KEYRING_FILE` | 必填，Ed25519 密钥环 JSON 的挂载路径 |
+| `INTERNAL_API_TOKEN` | 必填，校验 livehouse-api 的成员资料查询 |
+
+livehouse-api 只额外读取一个环境变量：
+
+| 变量 | 说明 |
+| --- | --- |
+| `INTERNAL_API_TOKEN` | 必填，与 worker、user 共用的内部 Bearer Token |
+
+两个服务的监听端口固定为 livehouse-user `8083`、livehouse-api `8081`，启动后注册到 Nacos。livehouse-api 通过 Nacos 发现 `livehouse-user`，JWKS 与成员资料都从用户服务读取，不再需要 `USER_SERVICE_URL`；JWKS 缓存有效期 7 天，未知 kid 会提前触发刷新以支持密钥轮换。其余服务仍使用以下环境变量：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PORT` | musichub `9090`、gateway `8080` | gateway 与 musichub 的监听端口 |
+| `MUSICHUB_CONFIG` | 必填 | musichub 的 Nacos 配置 Data ID（如 `musichub.json`） |
+| `LIVEHOUSE_ADDR` | `127.0.0.1:8082` | worker 监听地址 |
+| `POLICY_SERVICE_URL` | `http://127.0.0.1:8081` | worker 获取房间权限策略的地址 |
+| `USER_SERVICE_NAME` | `livehouse-user` | gateway 的用户 Nacos 服务名 |
+| `LIVEHOUSE_API_NAME` | `livehouse-api` | gateway 的房间与音乐 Nacos 服务名 |
+| `REDIS_URL` | `redis://127.0.0.1:6379` | gateway 与 worker 共用的 Redis |
+| `LIVEHOUSE_REDIS_PREFIX` | `livehouse` | Redis key 前缀，环境间需隔离 |
+| `INTERNAL_API_TOKEN` | 空 | 内部 `/rpc`、策略与用户资料接口 Bearer Token，生产必须设置 |
+| `CANARY_NACOS_NAMESPACE` | 空 | Canary namespace；需同时隔离 DB、Redis 前缀和密钥 |
+
+从旧配置迁移：`PORT` 改为固定端口；`AUTH_ISSUER`、`AUTH_AUDIENCE`、`AUTH_ACCESS_TTL_SECS` → `auth.*`；`AUTH_ACTIVE_KID` → `user.activeKid`；`REFRESH_COOKIE_NAME` → `user.refreshCookieName`；`USER_DB_PATH`、`IDENTITY_DB_PATH` → `user.database`；`HOUSE_DB_PATH` → `api.databaseUrl`（改为 PostgreSQL DSN）；`CORS_ORIGINS` → `corsOrigins`；`ROOMS_CONFIG` → `api.rooms`；`PUBLIC_BASE_URL` → `api.publicBaseUrl`；`LIVEHOUSE_API`、`LIVEHOUSE_RPC_URL` → `api.workerUrl`；`USER_SERVICE_URL` 与 `MUSICHUB_NACOS_NAMESPACE` 不再需要；`DEBUG` → `api.debug`；`AUTH_KEYRING_FILE`、`INTERNAL_API_TOKEN` 保持环境变量（user 也需要）。
+
+worker 使用 `AUTH_ISSUER`、`AUTH_AUDIENCE`、`AUTH_JWKS_URL` 验证用户令牌（前两者需与 `livehouse.json` 的 `auth` 保持一致），JWKS 使用内存 + Redis 二级缓存，有效期 7 天；使用 `POLICY_SERVICE_URL` 和 `INTERNAL_API_TOKEN` 获取房间策略。`POLICY_REFRESH_SECS=30`、`POLICY_MAX_STALE_SECS=300`、`ALLOW_GUESTS=true` 为默认值；`auth.accessTtlSeconds` 不应大于 worker 的 `AUTH_MAX_TOKEN_TTL_SECS`（默认 3600）。生产 Web 应配置 `ALLOWED_ORIGINS`；无 Origin 的受信原生客户端可显式设置 `ALLOW_NO_ORIGIN=true`。
+
+密钥环格式如下。私钥只能放在受控 secret 中，公钥通过 `/api/user/.well-known/jwks.json` 发布；数据库故障不影响 JWKS 读取。
+
+```json
+{
+  "keys": [
+    { "kid": "2026-11", "privateKey": "<base64url-encoded-32-byte-seed>" }
+  ]
+}
+```
+
+## API 接口
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `POST` | `/api/user/register`、`/api/user/login` | 注册/登录并设置 refresh cookie |
+| `POST` | `/api/user/refresh`、`/api/user/logout` | 轮换/注销 refresh session |
+| `GET` / `PATCH` | `/api/user/me` | 账号资料 |
+| `POST` | `/api/user/password` | 修改密码并撤销登录会话 |
+| `GET` | `/api/user/.well-known/jwks.json` | Ed25519 JWKS |
+| `POST` | `/api/house/add` | 创建公开/私有房间，必须登录 |
+| `GET` / `POST` | `/api/house/search` | 搜索公开房间及当前账号所属私有房间 |
+| `GET` / `PATCH` / `DELETE` | `/api/house/{id}` | 房间详情、设置与删除 |
+| `GET` / `PATCH` / `DELETE` | `/api/house/{id}/members[/{subject}]` | 成员与角色管理 |
+| `POST` | `/api/house/{id}/transfer`、`/leave` | 转让或离开 |
+| `GET` | `/api/house/{id}/code` | 房主/管理员读取当天房间码与邀请链接 |
+| `GET` | `/api/house/codes/{code}` | 房间码预览 |
+| `POST` | `/api/house/codes/{code}/accept` | 使用房间码加入 |
+| `POST` | `/api/music/pick`、`/recommend` | 点歌和推荐；必须提供有效用户 Bearer Token |
+| `POST` | `/api/music/search`、`/searchsonglist`、`/resolve` | 音乐搜索和播放地址解析 |
+| `POST` | `/internal/users/lookup` | livehouse-api 批量读取成员资料，需 `INTERNAL_API_TOKEN` |
+
+创建房间请求：`{ "name": "深夜电台", "desc": "", "visibility": "private" }`。私有房间仅使用 6 位日更房间码加入：以房间密钥和 UTC 日期进行 HMAC-SHA256 派生，同一天保持不变，次日失效；当天码冲突时递增计数器重新派生。旧随机邀请链接、使用次数和撤销接口已移除。点歌不再接受客户端显示名，房间队列使用已验证令牌中的账号资料。
 
 ## Build and run
 
 ```bash
+go build -o livehouse-user ./cmd/livehouse-user
 go build -o livehouse-api ./cmd/livehouse-api
 go build -o musichub ./cmd/musichub
 cargo build --release --locked -p gateway -p livehouse-worker
 ```
 
-启动前先运行 Nacos 和 Redis，然后分别启动：
+启动前准备 Nacos（livehouse 相关服务需发布 `livehouse.json`，其中 `api.databaseUrl` 必填）、PostgreSQL、Redis、身份密钥环和必要环境变量，然后分别启动 musichub、livehouse-user、livehouse-worker、livehouse-api 与 gateway。Windows 下二进制带 `.exe`。`build.sh` 构建所有服务。
 
-```bash
-./musichub
-./target/release/livehouse-worker
-LIVEHOUSE_API_CONFIG=livehouse-api.json ./livehouse-api
-./target/release/gateway
-```
-
-Windows 下二进制带 `.exe`。worker 在 Windows 使用系统 TLS，其他平台使用 rustls；gateway 始终使用 rustls。`build.sh` 构建所有服务，Rust 产物位于 `target/release`。`.deploy` 部署配置不在本次改造范围内。
-
-### HTTPS 与证书目录
-
-gateway 读取 acme.sh 输出的 `fullchain.pem` 与 `privkey.pem`，在 `TLS_PORT`（默认 `443`）终结 HTTPS，并每 30 秒检查证书热加载。也可通过 `TLS_CERT_FILE`、`TLS_KEY_FILE` 指定证书。启用后前端使用 `https://music.example.com` 和 `wss://music.example.com`。
+旧 Redis 运行时中的 `password`、`emailHash` 和旧投票 key 会在加载/重写时忽略或清除；旧密码不会转换成房间码。worker 的 JWKS 使用内存 + Redis 二级缓存，有效期 7 天；公开 WS 游客入口限制为 10 次/分钟/IP，认证失败限制为 20 次/分钟/IP。
 
 ## 前端
 
 ```bash
 cd frontend
 npm ci
-npm run dev
 npm run type-check
 npm run lint
 npm run build
 ```
 
-Web 构建通过 `VITE_WS_URL`、`VITE_API_URL`、`VITE_APP_NAME` 注入公开配置，读取 `.env.production` 与控制台环境变量，产物位于 `frontend/dist/`。开发服务需安装 NSH CLI；Web 生产构建会自动准备固定版本工具链。开发模式和 Android 的默认地址在 `frontend/src/utils/config.ts`。部署说明见 [frontend/README.md](frontend/README.md)。前端规范见 [frontend/AGENTS.md](frontend/AGENTS.md) 与 [frontend/DESIGN.md](frontend/DESIGN.md)。
+access token 只保存在内存，refresh token 通过 `Alisten-Refresh-Token` 响应头下发并保存在本地存储，刷新时以同名请求头携带（同站部署仍兼容 HttpOnly cookie）；401 最多刷新并重试一次。私有房间码通过 `/invite/<code>` 打开，页面使用 `Referrer-Policy: no-referrer`，接受后通过 History API 清除 URL 中的 code 并直接进入，不刷新页面。prod/canary 切换会清理账号 token 和房间状态。
+
+Web 构建通过 `VITE_WS_URL`、`VITE_API_URL`、`VITE_APP_NAME` 注入公开配置。开发模式和 Android 默认地址在 `frontend/src/utils/config.ts`。部署说明见 [frontend/README.md](frontend/README.md)，前端规范见 [frontend/AGENTS.md](frontend/AGENTS.md)。
+
+## 验证
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace
+cargo check --workspace --locked
+go test ./...
+cd frontend && npm run type-check && npm run lint && npm run build
+```
+
+livehouse-api 的 store 与 HTTP 测试需要 PostgreSQL：设置 `TEST_DATABASE_URL='postgres://user:pass@127.0.0.1:5432/db?sslmode=disable'` 后运行 `go test ./cmd/livehouse-api/...`，未设置时这些用例会跳过。

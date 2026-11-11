@@ -14,6 +14,8 @@ import Clock3 from '@/assets/icons/Clock3.svg'
 import Download from '@/assets/icons/Download.svg'
 import Ellipsis from '@/assets/icons/Ellipsis.svg'
 import ExternalLink from '@/assets/icons/ExternalLink.svg'
+import Eye from '@/assets/icons/Eye.svg'
+import EyeOff from '@/assets/icons/EyeOff.svg'
 import Headphones from '@/assets/icons/Headphones.svg'
 import Heart from '@/assets/icons/Heart.svg'
 import HelpCircle from '@/assets/icons/HelpCircle.svg'
@@ -22,6 +24,8 @@ import House from '@/assets/icons/House.svg'
 import Info from '@/assets/icons/Info.svg'
 import ListMusic from '@/assets/icons/ListMusic.svg'
 import LockKeyhole from '@/assets/icons/LockKeyhole.svg'
+import LogIn from '@/assets/icons/LogIn.svg'
+import LogOut from '@/assets/icons/LogOut.svg'
 import MessageCircle from '@/assets/icons/MessageCircle.svg'
 import MoreHorizontal from '@/assets/icons/MoreHorizontal.svg'
 import Music2 from '@/assets/icons/Music2.svg'
@@ -58,6 +62,8 @@ export const icons = {
   Download,
   Ellipsis,
   ExternalLink,
+  Eye,
+  EyeOff,
   Headphones,
   Heart,
   HelpCircle,
@@ -66,6 +72,8 @@ export const icons = {
   Info,
   ListMusic,
   LockKeyhole,
+  LogIn,
+  LogOut,
   MessageCircle,
   MoreHorizontal,
   Music2,

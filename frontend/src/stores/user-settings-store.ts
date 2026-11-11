@@ -1,6 +1,7 @@
 import type { PlayMode, User } from '@/types'
 import { localStorage } from '@/utils/storage'
 import { generateGravatarUrl } from '@/utils/user'
+import { authStore } from './auth-store'
 import { notificationStore } from './notification-store'
 import { Store } from './store-base'
 import { websocketStore } from './websocket-store'
@@ -43,11 +44,15 @@ class UserSettingsStore extends Store<UserSettingsState> {
   }
 
   get currentUser(): User {
+    if (authStore.state.account) {
+      const account = authStore.state.account
+      return { name: account.name, avatar: account.avatar, kind: 'account' }
+    }
     const displayName = this.state.userName || '匿名用户'
     const avatar = this.state.userEmail
       ? generateGravatarUrl(this.state.userEmail, 200)
       : `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(displayName)}`
-    return { name: displayName, avatar }
+    return { name: displayName, avatar, kind: 'guest' }
   }
 
   get emailValidation() {
@@ -83,12 +88,15 @@ class UserSettingsStore extends Store<UserSettingsState> {
       return true
     const clientTimeMs = Date.now()
     try {
-      const res = await websocketStore.request('member.update', {
-        name: profile.name,
-        email: profile.email,
-        clientTimeMs,
-      })
-      websocketStore.recordClockSample(clientTimeMs, Date.now(), res.serverTimeMs)
+      if (authStore.state.account) {
+        await authStore.updateProfile(profile.name, authStore.state.account.avatar)
+      } else {
+        const res = await websocketStore.request('member.update', {
+          name: profile.name,
+          clientTimeMs,
+        })
+        websocketStore.recordClockSample(clientTimeMs, Date.now(), res.serverTimeMs)
+      }
       return true
     } catch (error) {
       notificationStore.error(error instanceof Error ? error.message : '同步用户信息失败')

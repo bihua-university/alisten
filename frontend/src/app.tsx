@@ -1,8 +1,10 @@
 import type { ViewRef } from 'nsh'
 import type { IconName } from './components/icon'
 import type { MobileTabView } from './components/mobile-tab-pages'
+import type { RoomCodeDetails } from './utils/api'
 import type { MusicSearchSelection, RoomInfo } from '@/types'
 import { cleanup, createMotion, ErrorBoundary, LayoutAnimation, Overlay, Scroll, signal, Text, View, windowSize } from 'nsh'
+import { AccountDialog } from './components/account-dialog'
 import { AudioEngine } from './components/audio-engine'
 import { ChatPanel } from './components/chat-panel'
 import { HeaderSearch } from './components/header-search'
@@ -15,10 +17,13 @@ import { PlayerBar } from './components/player-bar'
 import { PlaylistPanel } from './components/playlist-panel'
 import QueuePage from './components/queue-page'
 import RoomBrowser from './components/room-browser'
+import { RoomCodeCard } from './components/room-code'
+import RoomSettingsPage from './components/room-settings-page'
 import SearchPage from './components/search-page'
 import SettingsPage from './components/settings-page'
 import { EmptyState, IconButton, Modal, TextButton } from './components/ui'
 import { useStore } from './hooks/use-store'
+import { authStore } from './stores/auth-store'
 import { chatStore } from './stores/chat-store'
 import { notificationStore } from './stores/notification-store'
 import { playerStore } from './stores/player-store'
@@ -27,17 +32,15 @@ import { searchStore } from './stores/search-store'
 import { userSettingsStore } from './stores/user-settings-store'
 import { websocketStore } from './stores/websocket-store'
 import { brand, compact, font, foreground, motionDuration, muted, success, surface } from './theme'
+import { getRoomCode } from './utils/api'
 import { applyEnvironment } from './utils/environment'
 import { getLocation, onHostEvent, reloadApp, shareRoom } from './utils/runtime'
-import { saveLastJoinedRoom, saveRoomPassword } from './utils/user'
 
-type AppView = 'listen' | 'search' | 'queue' | 'chat' | 'history' | 'rooms' | 'settings'
+type AppView = 'listen' | 'search' | 'queue' | 'chat' | 'history' | 'rooms' | 'settings' | 'room-settings'
 type DetailPanelView = 'queue' | 'chat' | 'history'
 
 const navigation: { view: AppView, label: string, icon: IconName }[] = [
   { view: 'listen', label: '正在聆听', icon: 'Headphones' },
-  { view: 'queue', label: '播放列表', icon: 'ListMusic' },
-  { view: 'chat', label: '房间聊天', icon: 'MessageCircle' },
   { view: 'history', label: '播放历史', icon: 'History' },
   { view: 'rooms', label: '发现房间', icon: 'House' },
 ]
@@ -177,39 +180,57 @@ export function App() {
       changePanel(current => current === 'chat' ? null : 'chat')
     }
   }
-  const join = async (room: RoomInfo, password?: string) => {
+  const join = async (room: RoomInfo) => {
     websocketStore.disconnect()
     playerStore.resetRoom()
     chatStore.reset()
     searchStore.clearSearchResults()
     roomStore.updateRoomInfo(room)
-    roomStore.setCurrentPassword(password)
     try {
       await websocketStore.connectAndWait()
     } catch (error) {
       websocketStore.disconnect()
       throw error
     }
-    if (password)
-      saveRoomPassword(room.id, password)
-    saveLastJoinedRoom(room.id)
   }
   const enterRoom = () => {
     joined.set(true)
     setView('listen')
     changePanel(() => null)
   }
+  const afterRoomDeleted = () => {
+    websocketStore.disconnect()
+    playerStore.resetRoom()
+    chatStore.reset()
+    searchStore.clearSearchResults()
+    roomStore.resetRoomInfo()
+    joined.set(false)
+    changePanel(() => null)
+    setView('rooms')
+    notificationStore.success('房间已删除')
+  }
+  const shareInvite = signal<RoomCodeDetails | null>(null)
+  const shareBusy = signal(false)
   const share = async () => {
-    const url = applyEnvironment(getLocation())
-    url.searchParams.set('houseId', roomStore.state.id)
-    url.searchParams.set('housePwd', '')
+    if (shareBusy())
+      return
+    shareBusy.set(true)
     try {
-      const result = await shareRoom(`加入我的音乐房间 - ${roomStore.state.name}`, url.href)
-      if (result === 'copied')
-        notificationStore.success('房间链接已复制')
+      if (roomStore.state.visibility === 'private') {
+        shareInvite.set(await getRoomCode(roomStore.state.id))
+      } else {
+        const location = applyEnvironment(getLocation())
+        location.pathname = '/'
+        location.searchParams.set('houseId', roomStore.state.id)
+        const result = await shareRoom(`加入我的音乐房间 - ${roomStore.state.name}`, location.href)
+        if (result === 'copied')
+          notificationStore.success('房间链接已复制')
+      }
     } catch (error) {
       if (!(error instanceof DOMException && error.name === 'AbortError'))
-        notificationStore.error('无法分享房间链接')
+        notificationStore.error(error instanceof Error ? error.message : '无法分享房间')
+    } finally {
+      shareBusy.set(false)
     }
   }
   const mobile = compact
@@ -273,7 +294,7 @@ export function App() {
               <If when={!mobile()}>
                 <ConnectionStatus joined={joined()} />
               </If>
-              <UserProfile onPress={() => setView('settings')} />
+              <UserProfile onSettings={() => setView('settings')} />
             </View>
           </View>
           <View style={{ flex: 1, minHeight: 0, flexDirection: 'row', gap: mobile() ? 0 : 8, padding: mobile() ? 0 : 8, backgroundColor: '#000000' }}>
@@ -304,6 +325,9 @@ export function App() {
               </If>
               <If when={view() === 'settings'}>
                 <SettingsPage />
+              </If>
+              <If when={joined() && view() === 'room-settings'}>
+                <RoomSettingsPage onDeleted={afterRoomDeleted} />
               </If>
             </View>
             <If when={joined() && panel() && view() !== panel() && !mobile()}>
@@ -348,6 +372,11 @@ export function App() {
           </View>
         </If>
       </View>
+      <If when={shareInvite()}>
+        <Modal title="邀请朋友" onClose={() => shareInvite.set(null)}>
+          <RoomCodeCard invite={shareInvite()!} roomName={roomStore.state.name} />
+        </Modal>
+      </If>
       <If when={helpOpen()}>
         <Modal title="同频" onClose={() => helpOpen.set(false)}>
           <View style={{ gap: 16 }}>
@@ -411,6 +440,17 @@ function HeaderMenu(props: {
               />
             )}
           </Each>
+          <If when={props.joined}>
+            <MenuItem
+              icon="Settings"
+              label="房间设置"
+              selected={props.view === 'room-settings'}
+              onPress={() => {
+                props.onNavigate('room-settings')
+                open.set(false)
+              }}
+            />
+          </If>
           <MenuItem
             icon="Settings"
             label="设置"
@@ -459,11 +499,96 @@ function MenuItem(props: { icon: IconName, label: string, selected?: boolean, di
   )
 }
 
-function UserProfile(props: { onPress: () => void }) {
+function UserProfile(props: { onSettings: () => void }) {
   const name = useStore(userSettingsStore, state => state.userName)
+  const account = useStore(authStore, state => state.account)
+  const open = signal(false)
+  const accountOpen = signal(false)
+  const loggingOut = signal(false)
+  const popup = createMotion()
+  let anchor: ViewRef | undefined
+  const toggle = () => {
+    if (!open()) {
+      void popup.play({
+        duration: motionDuration(200),
+        keyframes: [
+          { opacity: 0, translateY: -8, scale: 0.96 },
+          { opacity: 1, translateY: 0, scale: 1 },
+        ],
+      })
+    }
+    open.update(value => !value)
+  }
+  const logout = async () => {
+    if (loggingOut())
+      return
+    loggingOut.set(true)
+    try {
+      await authStore.logout()
+      open.set(false)
+    } catch (reason) {
+      notificationStore.error(reason instanceof Error ? reason.message : '退出登录失败，请重试')
+    } finally {
+      loggingOut.set(false)
+    }
+  }
   return (
-    <View role="button" class="cursor-pointer" accessibilityLabel="设置" hitSlop={6} onPress={props.onPress} style={{ width: 34, height: 34, borderRadius: 999, alignItems: 'center', justifyContent: 'center', backgroundColor: '#203320' }}>
-      <Text style={[font(4), { color: brand }]}>{(name() || '听').slice(0, 1)}</Text>
+    <View ref={anchor}>
+      <View role="button" class="cursor-pointer" accessibilityLabel={account() ? '账号与设置' : '登录或创建账号'} accessibilityState={{ expanded: open() }} hitSlop={6} onPress={toggle} style={{ width: 34, height: 34, borderRadius: 999, alignItems: 'center', justifyContent: 'center', backgroundColor: open() ? '#3b3b3e' : '#203320' }}>
+        <Text style={[font(4), { color: brand }]}>{(account()?.name || name() || '听').slice(0, 1)}</Text>
+      </View>
+      <If when={open()}>
+        <Overlay
+          anchor={anchor}
+          placement="bottom"
+          align="end"
+          offset={12}
+          onPressOutside={() => open.set(false)}
+          onCancel={() => open.set(false)}
+          style={[{ width: 248, padding: 6, gap: 4, borderWidth: 1, borderColor: '#333337', borderRadius: 8, backgroundColor: '#242427', boxShadow: '0 8px 24px rgba(0,0,0,0.24)', transformOrigin: 'top right' }, popup.style]}
+        >
+          <If
+            when={account()}
+            else={(
+              <View style={{ gap: 4 }}>
+                <MenuItem
+                  icon="LogIn"
+                  label="登录 / 创建账号"
+                  onPress={() => {
+                    open.set(false)
+                    accountOpen.set(true)
+                  }}
+                />
+                <MenuItem
+                  icon="Settings"
+                  label="设置"
+                  onPress={() => {
+                    open.set(false)
+                    props.onSettings()
+                  }}
+                />
+              </View>
+            )}
+          >
+            <View style={{ gap: 4 }}>
+              <View style={{ gap: 4, paddingHorizontal: 12, paddingTop: 8, paddingBottom: 12, marginBottom: 2, borderBottomWidth: 1, borderBottomColor: '#333337' }}>
+                <Text style={[font(), { color: foreground, fontWeight: '600', numberOfLines: 1 }]}>{account()!.name}</Text>
+                <Text style={[font(-2), { color: muted, numberOfLines: 1 }]}>{account()!.email}</Text>
+              </View>
+              <MenuItem
+                icon="Settings"
+                label="个人设置"
+                onPress={() => {
+                  open.set(false)
+                  props.onSettings()
+                }}
+              />
+              <MenuItem icon="LogOut" label={loggingOut() ? '正在退出…' : '退出登录'} disabled={loggingOut()} onPress={() => void logout()} />
+            </View>
+          </If>
+        </Overlay>
+      </If>
+      <AccountDialog open={accountOpen()} onClose={() => accountOpen.set(false)} />
     </View>
   )
 }

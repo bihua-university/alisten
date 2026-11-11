@@ -141,10 +141,13 @@ npm run build:android
 
 ## WebSocket 通信架构
 
-NSH 的 WebSocket 与 REST 默认地址集中在 `src/utils/config.ts`，Web 生产构建支持环境变量覆盖。Rust livehouse 是唯一房间状态持有者，gateway 按 Redis 房间归属转发；Go livehouse-api 只保留 HTTP 兼容 API。
+NSH 的 WebSocket 与 REST 默认地址集中在 `src/utils/config.ts`，Web 生产构建支持环境变量覆盖。Rust livehouse 是房间运行时状态持有者，gateway 按 Redis 房间归属转发；`livehouse-user` 只负责账号/JWT/JWKS，`livehouse-api` 负责房间、成员、日更房间码、权限策略与音乐 HTTP API。
 
 ### 连接方式
-- 连接 URL 格式：`${wsUrl}/ws?roomId=${roomId}&password=${password}`
+- 连接 URL 格式：`${wsUrl}/ws?roomId=${roomId}`，不包含密码或 access token
+- `onopen` 第一帧发送 `session.authenticate`（可选账号 token、游客昵称和 `clientTimeMs`）；收到成功响应前不发送业务请求，成功后才处理 `room.snapshot`
+- access token 只保存在 `auth-store` 内存中；refresh token 通过登录/注册/刷新响应的 `Alisten-Refresh-Token` 响应头下发，前端保存在本地存储，刷新时放在同名请求头（同站部署仍兼容 HttpOnly cookie）；HTTP 请求统一走 `src/utils/api-client.ts`，401 最多刷新并重试一次。token 刷新后通过 `session.reauthenticate` 续期
+- 私有房间 `NOT_FOUND` 提示“房间不存在或需要邀请”，不降级游客；`session.revoked` 提示并断开，不自动重连
 - 自动重连：**指数退避且不设次数上限**，3s → 6s → 12s → 24s → 30s(封顶)。不要改回「固定次数后放弃」，移动端切后台会导致永久失联
 - 心跳间隔：5 秒，发送 v2 `clock.ping` 请求并携带 `clientTimeMs`；服务端响应用于估计时钟偏移，同时兼作保活帧
 - **不要**仅凭「未收到心跳响应」判断连接死活。失效检测依赖死连接 write 触发的 `onerror`/`onclose`，回前台时检查 `readyState`
@@ -167,8 +170,16 @@ NSH 的 WebSocket 与 REST 默认地址集中在 `src/utils/config.ts`，Web 生
 - Store 通过 `registerEventHandler` 订阅内部 DTO 事件；v2 的 snapshot/changed 事件由 WebSocket 层转换为播放、队列等局部快照后分发
 - `protocol.error` 与失败响应统一弹 Toast；不得解析文案判断业务分支
 - 实时请求仅包括队列、投票切歌、聊天、成员、设置和播放同步。不提供暂停、恢复或 seek
-- 点歌、搜索、歌单与推荐统一走 `utils/api.ts` 的 HTTP 请求，均不依赖 WebSocket 连接状态
+- 点歌、搜索、歌单与推荐统一走 `utils/api.ts` 的 HTTP 请求，均不依赖 WebSocket 连接状态；点歌和推荐必须登录并携带有效用户 Bearer Token
 - 加入后的 `room.snapshot` 已包含播放、队列、成员和设置，不要在每次连接后重复请求这四类快照；没有周期 `playback.sync` 大快照
+
+### 房间可见性与邀请
+
+- 创建房间只提交 `name`、`desc`、`visibility`，不提供密码输入；`RoomInfo` 使用 `visibility`，不再有 `needPwd`
+- 房间列表只展示服务端可见结果：游客仅公开房间，账号还包括所属私有房间，不在前端隐藏私有房间
+- 私有房间仅通过 6 位数字/大写字母日更房间码加入；房间码由房间密钥和 UTC 日期通过 HMAC 生成，碰撞时递增计数器避让，前端不再解析 `/invite/<code>` 或粘贴的邀请链接
+- 未登录大厅提示仅显示公开房间，并隐藏“加入房间”和“创建房间”；登录后可通过“加入房间”输入 6 位码。房主/管理员可在三点菜单的房间设置读取当天房间码并复制，分享弹窗同样只复制房间码
+- 点歌不发送 `password`、客户端 `user` 或 `displayName`，服务端从已验证的用户令牌获取账号资料
 
 ---
 

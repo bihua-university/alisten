@@ -19,7 +19,7 @@ export interface Error {
   message: string
 }
 
-export type ErrorCode = 'INVALID_MESSAGE' | 'UNSUPPORTED_VERSION' | 'UNKNOWN_TYPE' | 'INVALID_ARGUMENT' | 'NOT_FOUND' | 'UNAUTHORIZED' | 'RATE_LIMITED' | 'CONFLICT' | 'PROVIDER_ERROR' | 'UNAVAILABLE' | 'LEASE_LOST' | 'INTERNAL_ERROR'
+export type ErrorCode = 'INVALID_MESSAGE' | 'UNSUPPORTED_VERSION' | 'UNKNOWN_TYPE' | 'INVALID_ARGUMENT' | 'NOT_FOUND' | 'UNAUTHORIZED' | 'UNAUTHENTICATED' | 'FORBIDDEN' | 'RATE_LIMITED' | 'CONFLICT' | 'PROVIDER_ERROR' | 'UNAVAILABLE' | 'LEASE_LOST' | 'INTERNAL_ERROR'
 
 export interface HeartbeatRequest {
   clientTimeMs: number
@@ -168,13 +168,28 @@ export interface SongRef {
 export type Source = 'netease' | 'qq' | 'kuwo'
 
 export interface User {
-  emailHash: string
   name: string
+  avatar: string
+  kind: 'account' | 'guest' | 'system' | 'api-key'
+  memberId?: number
+}
+
+export interface SessionAuthentication {
+  accessToken?: string
+  displayName?: string
+  clientTimeMs: number
+}
+
+export interface AuthenticatedSession {
+  memberId: number
+  principal: { kind: User['kind'], name: string, avatar: string }
+  role: 'owner' | 'admin' | 'member' | 'guest'
+  roomSessionExpiresAt: number
+  serverTimeMs: number
 }
 
 export interface UserUpdateRequest {
   clientTimeMs: number
-  email: string
   name: string
 }
 
@@ -203,6 +218,8 @@ export interface RoomSnapshot {
 
 export interface RequestDataMap {
   'clock.ping': HeartbeatRequest
+  'session.authenticate': SessionAuthentication
+  'session.reauthenticate': SessionAuthentication
   'room.sync': Empty
   'chat.send': ChatRequest
   'member.update': UserUpdateRequest
@@ -218,6 +235,8 @@ export interface RequestDataMap {
 
 export interface ResponseDataMap {
   'clock.ping': HeartbeatResult
+  'session.authenticate': AuthenticatedSession
+  'session.reauthenticate': AuthenticatedSession
   'room.sync': RoomSnapshot
   'chat.send': Empty
   'member.update': UserUpdateResult

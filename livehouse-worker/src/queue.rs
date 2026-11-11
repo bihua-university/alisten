@@ -138,6 +138,7 @@ mod tests {
         Track {
             song: item.song.clone(),
             user: item.user.clone(),
+            pick_subject: String::new(),
             likes: item.likes,
             queued_at_ms: item.queued_at_ms,
             voters: HashSet::new(),

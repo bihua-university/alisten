@@ -37,9 +37,11 @@ From left to right: More, Back, and Forward navigation buttons; Home and the sea
 - Home returns to the listening page after joining a room, or opens room discovery before joining.
 - While on the home page, keep the top Home icon highlighted in brand green and expose its selected accessibility state. Restore its normal color on other pages.
 - Connection status indicates not joined, connecting, synchronized online, or reconnecting. After joining, a disconnected status can be clicked to retry.
-- The More menu contains Listening, Playlist, Room Chat, Playback History, Discover Rooms, Settings, Share Room, and Help.
-- Place Home immediately to the left of search. Share Room is available only in the More menu. Chat and playlist shortcuts belong in the bottom player; the avatar opens personal settings.
-- Use an anchored NSH `Overlay` for the More menu. Close it after selecting an item, pressing outside, or pressing Escape / Back.
+- The More menu contains Listening, Playback History, Discover Rooms, Room Settings while joined, Settings, Share Room, and Help. Playlist and Room Chat remain available only from the bottom player and mobile navigation.
+- Place Home immediately to the left of search. Share Room is available only in the More menu. Chat and playlist shortcuts belong in the bottom player. The avatar opens an account menu: signed-out users can log in or create an account, while signed-in users see their account details, personal settings, and logout.
+- While joined, the More menu contains Room Settings. It opens a dedicated page for room-specific playback and sharing configuration, separate from personal settings.
+- Restore the account before mounting the application by rotating the persistent 30-day HttpOnly refresh cookie. Keep access tokens in memory only. Logout succeeds only after the server revokes the session and clears the cookie; network failures do not silently discard the displayed account state.
+- Use an anchored NSH `Overlay` for the More and account menus. Close them after selecting an item, pressing outside, or pressing Escape / Back.
 - The top bar's solid black styling applies to the bar itself. The search field, popover, and menu retain their own shapes and surface hierarchy.
 
 ### Search Entry Point
@@ -69,21 +71,23 @@ This redesign evolves the existing brand with `DESIGN_VARIANCE=4`, `MOTION_INTEN
 Room discovery is the joining entry point before a room is entered. Present it as a Spotify-style card shelf instead of a table or a plain list.
 
 - The page header keeps the brand eyebrow, the `text-ui-xl` title, and one supporting line. Do not add statistics, banners, or illustration blocks.
-- The toolbar holds one pill-shaped room search field (48px desktop, 44px mobile, radius 999px) and the brand-green Create Room action. Creating a room opens the shared dialog form.
+- The toolbar holds one pill-shaped room search field (48px desktop, 44px mobile, radius 999px). Signed-in users also see a secondary Join Room action and the brand-green Create Room action. Signed-out users see only a hint that public rooms are visible and login is available from the avatar; both room actions are hidden.
 - Each room is one card button: an `#181818` surface through the page-local `--color-room-card`, 12px padding, a 12px radius, and a 12px gap between cover and copy. Hover and keyboard focus lighten the card to `--color-surface` over 150ms. Cards carry no border.
 - Inside the card: a cover area with an 8px radius and a brand-green headphones glyph, the room name as a single-line `text-ui-base` title, a two-line clamped `text-ui-caption` description, and a `text-ui-sm` member count.
-- A locked room shows a pill badge with a lock icon and `密码` at the cover's top-left. Do not place the lock beside the room name.
+- A private room shows a pill badge with a lock icon and `私有` at the cover's top-left. Do not place the lock beside the room name.
 - Hover or keyboard focus reveals a 40px brand-green circular join affordance (34px on mobile) at the cover's bottom-right, fading in and sliding up over 150ms. Devices without hover show it permanently. It is decorative: the whole card opens the join dialog, and it is never a nested button.
 - Loading uses card-shaped placeholders in the same grid, not row skeletons.
-- The join dialog opens with a compact header: an 88px square cover beside the room name, the description, and the member count with a lock note for locked rooms (72px on mobile). Show the password field only for locked rooms and span the primary action across the dialog as a pill.
+- The join dialog opens with a compact header: an 88px square cover beside the room name, the description, and the member count with a private-room note (72px on mobile). Span the primary action across the dialog as a pill. Public rooms continue to join through their cards.
+- Join Room opens a focused dialog for private rooms with a visible label, format guidance above the field, one large monospaced input, inline errors, and a full-width Find Room action. Accept exactly six digits or uppercase letters and normalize lowercase input. Do not accept invite URLs or pasted links; joining a private room requires an account and a daily code.
+- Private-room owners and admins read the current daily room code on the Room Settings page. Derive it with HMAC from the room secret and UTC day, keep it stable throughout that day, and increment a deterministic adjustment counter when another room already owns the same code for the day. Room Settings uses a compact single-row layout with the room name, expiry, six-cell read-only code, and Copy Code action; narrow containers stack these regions. Sharing a private room from the More menu opens the larger code display with the same Copy Code action and no invite-link action. Legacy random invite links, use limits, and revocation controls are removed.
 
 ### Right Panel
 
 The panel is closed by default when joining a room. On desktop, open chat or the queue from the bottom player; clicking the same entry again closes it. If that content is already displayed as the main page, clicking again returns to the listening page.
 
-Room joining keeps the password dialog visible while connecting, disables duplicate submissions, and enters the listening page only after the WebSocket opens. A failed initial join stays in the dialog with a retryable error and does not save the rejected password. Closing a pending join cancels that attempt; established room connections retain unlimited reconnects.
+Room joining keeps the join dialog visible while connecting, disables duplicate submissions, and enters the listening page only after the WebSocket opens. A failed initial join stays in the dialog with a retryable error. Closing a pending join cancels that attempt; established room connections retain unlimited reconnects.
 
-Keep the room password input, validation error, and Join action together in a fixed dialog footer outside the scrolling room information. Reserve the measured header and footer heights when sizing the scroll area, so opening the keyboard does not require scrolling to reach the input or action. Focus the password field after the dialog finishes appearing, avoiding keyboard reveal calculations during the entrance animation. Apply the bottom safe area once, and omit its extra spacing while the keyboard is visible.
+Keep validation errors and the Join action together in a fixed dialog footer outside the scrolling room information. Reserve the measured header and footer heights when sizing the scroll area, so opening the keyboard does not require scrolling to reach the action. Apply the bottom safe area once, and omit its extra spacing while the keyboard is visible.
 
 Start clock calibration immediately on connection. Until the first measured clock sample arrives, use the snapshot's server timestamp to seed the offset before applying playback. Wait for the current audio source's load event before seeking to the room's current position and starting playback; compute that position at load completion so URL resolution and buffering time are included. Reconnect snapshots for an unchanged song reuse the loaded source and explicitly resynchronize, without waiting for another load event or reloading the audio. Ignore load events from replaced sources, and allow a failed source to be recreated even when resolving it returns the same URL.
 
@@ -151,35 +155,36 @@ Use a horizontal layout: cover on the left, song information and a wide progress
 - The volume area contains Mute, a 0–100 slider, and chat and queue shortcuts. The desktop slider is 90px wide.
 - Bottom chat and queue buttons turn brand green on hover, press, and keyboard focus. Keep the corresponding button highlighted and set `aria-pressed` while its main page or panel is open; restore its normal color after closing. Disable these buttons before joining a room.
 - Playback synchronizes automatically with the room, without a manual sync button. Settings in the More menu opens the application's settings page.
-- NetEase Cloud Music Cookie settings are hidden by default. Reveal and scroll to them after 7 consecutive activations of the settings page title, with no more than 2 seconds between adjacent activations. Support keyboard activation too. Unlocking lasts only for the current settings page visit and is not persisted; leaving and returning requires unlocking again.
 - With no song, display a music placeholder icon, no-song and unknown-artist labels, and zero progress.
 - On mobile the player is a floating card with 8px horizontal margins, a 12px radius, and a content-driven minimum height of 68px. Use 6px vertical and 8px horizontal inner padding. Keep the 56px cover, 18px skip icon, and 44px button target unchanged; reduce the card's surrounding space rather than scaling its contents. Show the title, artist, and a 3px bottom progress line; hide timestamps, volume, and auxiliary shortcuts.
 
 ## 5. Colors, Themes, and Surfaces
 
-Default to dark mode, with light and system-following options. Switch themes through root `data-theme` and semantic CSS variables, persisting the choice in appearance settings.
+Use dark mode only. Appearance settings retain font size but no theme selector, and any legacy saved light or system preference is ignored. `setColorScheme('dark')` and `palette()` keep pages, menus, popovers, and standalone dialogs on the same dark palette.
 
-The top bar, its menus and search popover, and the bottom player retain local dark variables, so the top and bottom bars remain black with light text in light mode. The main content, right panel, and settings page backgrounds always use `#121212`, with local dark variables for readable text and controls. Settings groups use `#1F1F1F` backgrounds. Standalone dialogs continue to follow the selected theme.
+The top bar and bottom player use solid black. Main content, right panels, and settings use `#121212`, and settings groups use `#1F1F1F`.
 
-| Purpose / Token | Dark | Light |
-| --- | --- | --- |
-| Frame `--color-frame` | `#000000` | `#e8e8ed` |
-| Main panel `--color-content` | `#121212` | `#121212` |
-| Right panel `--color-panel` | `#121212` | `#121212` |
-| General background `--color-background` | `#1c1c1e` | `#ffffff` |
-| Surface `--color-surface` | `#232326` | `#f3f3f6` |
-| Popover `--color-popover` | `#242427` | `#ffffff` |
-| Input `--color-input` | `#29292d` | `#f3f3f6` |
-| Primary text `--color-foreground` | `#f4f4f5` | `#202024` |
-| Secondary text `--color-foreground-subtle` | `#a6a6af` | `#64646e` |
-| Supporting text `--color-foreground-subtlest` | `#90909a` | `#71717b` |
-| Brand accent `--color-brand` | `#68d268` | `#68d268` |
-| Primary action `--color-primary` | `#68d268` | `#68d268` |
-| Divider `--color-border` | `#333337` | `#e6e6eb` |
-| Input border `--color-input-border` | `#414148` | `#d4d4dc` |
-| Selection `--color-selected` | `#3b3b3e` | `#e4e4e8` |
-| Subtle accent `--color-accent` | `#203320` | `#e7f6e7` |
-| Toast `--color-toast` | `#303034` | `#ffffff` |
+| Purpose / Token | Dark |
+| --- | --- |
+| Frame `--color-frame` | `#000000` |
+| Main panel `--color-content` | `#121212` |
+| Right panel `--color-panel` | `#121212` |
+| General background `--color-background` | `#1c1c1e` |
+| Surface `--color-surface` | `#232326` |
+| Popover `--color-popover` | `#242427` |
+| Input `--color-input` | `#29292d` |
+| Primary text `--color-foreground` | `#f4f4f5` |
+| Secondary text `--color-foreground-subtle` | `#a6a6af` |
+| Supporting text `--color-foreground-subtlest` | `#90909a` |
+| Brand accent `--color-brand` | `#68d268` |
+| Primary action `--color-primary` | `#68d268` |
+| Destructive text `--color-destructive` | `#ff929a` |
+| Destructive action `--color-destructive-action` | `#dc2626` |
+| Divider `--color-border` | `#333337` |
+| Input border `--color-input-border` | `#414148` |
+| Selection `--color-selected` | `#3b3b3e` |
+| Subtle accent `--color-accent` | `#203320` |
+| Toast `--color-toast` | `#303034` |
 
 - Treat the semantic constants and `palette()` in `src/theme.ts` as authoritative. The CSS variable names below remain the design-token names; NSH applies them through typed styles rather than a global stylesheet.
 - Standard components use semantic tokens. Do not add ad hoc colors or legacy Tailwind blue and purple colors as new brand accents.
@@ -214,7 +219,7 @@ Editable mobile controls use the fixed `text-mobile-input-safe` size (16px) to p
 - Playlist and recently played rows share a base layout: minimum height 68px, cover 42px, vertical padding 10px, horizontal padding 8px, and a flexible information area. Vertically center covers, text, and action buttons. Retain the same horizontal padding in the panel and on mobile.
 - Covers in song lists, the queue's current song, and playback history link to the music source when a valid `webUrl` exists, opening in a new tab. Without a valid HTTP(S) source link, show a plain cover. Show a brand-green external-link icon on hover or keyboard focus. Song requests retain a separate button.
 - The desktop room grid creates columns automatically with a minimum width of 235px and a cover aspect ratio of 1.6. Room cards keep a 24px row gap and a 20px column gap. Playlist grid columns have a minimum width of 150px.
-- Chat uses avatars, nicknames, times, and bubbles. Allow long messages to wrap. Bubbles follow the selected theme consistently.
+- Chat uses avatars, nicknames, times, and bubbles. Allow long messages to wrap. Bubbles follow the fixed dark theme consistently.
 
 ## 7. Dialogs, Notifications, and Feedback
 
@@ -226,7 +231,8 @@ Editable mobile controls use the fixed `text-mobile-input-safe` size (16px) to p
 - The top search popover is non-modal. Do not apply native modal focus trapping or an inert background.
 - Dropdown surfaces — the More menu, the search history popover, and the member popover — enter with a 200ms fade plus an 8px drop and a 0.96 scale from their anchor edge (`transform-origin` at the anchor corner). Because the native details slot keeps its content rendered while closed, key the More menu's animation off `[open]` so it replays on every open. Low performance mode keeps the 160ms fade without the transform; off and reduced motion switch instantly.
 - Settings is an application page within the main content area. Retain top navigation, the bottom player, and mobile navigation, without a native dialog, backdrop, or focus trap. On desktop, it can appear beside chat, the queue, or recently played. Entering settings preserves the open panel; bottom shortcuts only toggle or switch panels without leaving settings or discarding drafts. Keep the settings title and bottom save area fixed while the content scrolls independently. Do not provide a close button. Top Back returns to the previous page, and Forward can reopen settings.
-- Profile, appearance, playback, performance, history, and Cookie edits remain local page drafts until the shared bottom Save button updates Stores, local storage, and the server. Leaving the page discards unsaved drafts. Remove individual section save buttons. Cookie status queries only read status and do not save the token. Disable controls and duplicate submission while saving; retain failed items as drafts for retry.
+- Room Settings is a separate application page for the joined room. Playback mode changes apply immediately. Private-room owners and admins see the daily code; owners of non-system rooms also see a destructive Delete Room action with a modal confirmation. Successful deletion disconnects the client, clears room playback state, and returns to discovery.
+- Profile, appearance, playback, performance, and history edits remain local page drafts until the shared bottom Save button updates Stores, local storage, and the server. Only the nickname is editable in the profile; the email is read-only. Leaving the page discards unsaved drafts. Remove individual section save buttons. Disable controls and duplicate submission while saving; retain failed items as drafts for retry. NetEase Cookie administration and the hidden title-unlock interaction are not part of the settings UI.
 - Settings uses a single column of sections with rounded groups below section titles and fine internal dividers. Each row places its label and description on the left and control on the right; boolean options use switches. On mobile, place inputs and volume controls below descriptions. Preserve theme colors and brand-green accents.
 - Settings responds to its own container width. At widths of at most 640px, reduce padding and move inputs and volume controls below descriptions. Apply the same narrow layout when a desktop right panel is open. Keep the save area visible.
 - On narrow settings pages, stack every value control (including selects) below its label and description; keep only switches beside the text. Read the current container width reactively rather than capturing the first layout. Use a full-width Save button below the status message on mobile. Retain `#121212` for the page and `#1F1F1F` for setting groups.
@@ -319,6 +325,6 @@ The top bar and bottom player never use blur. New effects must cover every perfo
 | Performance levels | `src/stores/performance-store.ts`, `src/theme.ts` |
 | Web-only integration and storage migration | `host.js`, `src/utils/runtime.ts`, `src/utils/storage.ts` |
 
-Manually check UI changes in a real browser across dark and light themes, desktop and narrow screens, right-panel toggles, long text, font-size settings, keyboard operation, and reduced motion. Follow the testing rules in `AGENTS.md`: do not write UI or frontend unit tests, especially interface numeric or layout assertions. Changes to logic, types, or styles require at least `npm run type-check` and `npm run lint`. Changes affecting the build or dependencies require `npm run build`. Manually verify the relevant flows when changing playback, protocol behavior, or related interactions.
+Manually check UI changes in a real browser with the fixed dark theme, desktop and narrow screens, right-panel toggles, long text, font-size settings, keyboard operation, and reduced motion. Follow the testing rules in `AGENTS.md`: do not write UI or frontend unit tests, especially interface numeric or layout assertions. Changes to logic, types, or styles require at least `npm run type-check` and `npm run lint`. Changes affecting the build or dependencies require `npm run build`. Manually verify the relevant flows when changing playback, protocol behavior, or related interactions.
 
 Last updated: October 18, 2026.

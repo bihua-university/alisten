@@ -40,7 +40,6 @@ impl fmt::Display for Source {
 
 impl FromStr for Source {
     type Err = LivehouseError;
-
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "netease" => Ok(Self::Netease),
@@ -54,16 +53,55 @@ impl FromStr for Source {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    #[default]
+    Public,
+    Private,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    #[default]
+    Guest,
+    Member,
+    Admin,
+    Owner,
+}
+
+impl Role {
+    pub fn can_manage(self) -> bool {
+        self >= Role::Admin
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserKind {
+    Account,
+    #[default]
+    Guest,
+    System,
+    #[serde(rename = "api-key")]
+    ApiKey,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct User {
     pub name: String,
     #[serde(default)]
-    pub email_hash: String,
+    pub avatar: String,
+    #[serde(default)]
+    pub kind: UserKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<u64>,
 }
 
 impl User {
-    pub fn from_profile(name: String, email: &str, fallback: &str) -> Result<Self, LivehouseError> {
+    pub fn from_guest_profile(name: String, current: &User) -> Result<Self, LivehouseError> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 80 {
             return Err(LivehouseError::new(
@@ -71,26 +109,12 @@ impl User {
                 "昵称长度必须为 1–80 个字符",
             ));
         }
-        if email.is_empty() {
-            return Ok(Self {
-                name: format!("{name}({fallback})"),
-                email_hash: String::new(),
-            });
-        }
-        if email.len() > 320 {
-            return Err(LivehouseError::new(
-                ErrorCode::InvalidArgument,
-                "邮箱地址过长",
-            ));
-        }
         Ok(Self {
             name: name.to_owned(),
-            email_hash: format!("{:x}", md5::compute(email.trim().to_lowercase())),
+            avatar: current.avatar.clone(),
+            kind: UserKind::Guest,
+            member_id: current.member_id,
         })
-    }
-
-    pub fn key(&self) -> String {
-        format!("{}\n{}", self.name, self.email_hash)
     }
 }
 
@@ -118,6 +142,8 @@ pub struct Track {
     #[serde(default)]
     pub user: User,
     #[serde(default)]
+    pub pick_subject: String,
+    #[serde(default)]
     pub likes: u64,
     #[serde(default)]
     pub queued_at_ms: u64,
@@ -134,11 +160,9 @@ impl Track {
             queued_at_ms: self.queued_at_ms,
         }
     }
-
     pub fn key(&self) -> (&str, Source) {
         (&self.song.id, self.song.source)
     }
-
     pub fn song_ref(&self) -> SongRef {
         SongRef {
             id: self.song.id.clone(),
@@ -210,7 +234,7 @@ impl PlaybackAnchor {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackData {
     pub song: Option<Song>,
@@ -260,7 +284,7 @@ pub struct RoomInfo {
     pub description: String,
     pub population: u64,
     pub create_time: u64,
-    pub need_pwd: bool,
+    pub visibility: Visibility,
     pub ultimate: bool,
 }
 
@@ -272,7 +296,7 @@ pub struct PersistedRoom {
     #[serde(default)]
     pub description: String,
     #[serde(default)]
-    pub password: String,
+    pub visibility: Visibility,
     #[serde(default)]
     pub ultimate: bool,
     pub created_at_ms: u64,
@@ -299,14 +323,14 @@ impl PersistedRoom {
         id: String,
         name: String,
         description: String,
-        password: String,
+        visibility: Visibility,
         ultimate: bool,
     ) -> Self {
         let mut room = Self {
             id,
             name,
             description,
-            password,
+            visibility,
             ultimate,
             created_at_ms: now_ms(),
             revision: 0,
@@ -321,12 +345,10 @@ impl PersistedRoom {
         room.normalize_queue();
         room
     }
-
     pub fn normalize_queue(&mut self) {
         crate::queue::sort_tracks(&mut self.queue);
         self.queue_checksum = crate::queue::checksum_tracks(&self.queue);
     }
-
     pub fn info(&self) -> RoomInfo {
         RoomInfo {
             id: self.id.clone(),
@@ -334,18 +356,16 @@ impl PersistedRoom {
             description: self.description.clone(),
             population: self.population,
             create_time: self.created_at_ms,
-            need_pwd: !self.password.is_empty(),
+            visibility: self.visibility,
             ultimate: self.ultimate,
         }
     }
-
     pub fn queue(&self) -> QueueData {
         QueueData {
             items: self.queue.iter().map(Track::queue_item).collect(),
             checksum: self.queue_checksum.clone(),
         }
     }
-
     pub fn playback_at(&self, now: u64) -> PlaybackData {
         let duration = self
             .current
@@ -361,7 +381,6 @@ impl PersistedRoom {
             server_time_ms: now,
         }
     }
-
     pub fn finish_expired(&mut self, now: u64) -> bool {
         let Some(current) = self.current.as_ref() else {
             return false;
@@ -380,7 +399,6 @@ impl PersistedRoom {
         self.advance(now, None);
         true
     }
-
     pub fn advance(&mut self, now: u64, random_index: Option<usize>) {
         self.vote_clear();
         if self.queue.is_empty() {
@@ -400,7 +418,6 @@ impl PersistedRoom {
         self.current = Some(next);
         self.normalize_queue();
     }
-
     fn vote_clear(&mut self) {
         if let Some(current) = self.current.as_mut() {
             current.voters.clear();
@@ -457,7 +474,6 @@ pub struct VoteResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn track(id: &str, duration_ms: u64) -> Track {
         Track {
             song: Song {
@@ -466,12 +482,12 @@ mod tests {
                 ..Song::default()
             },
             user: User::default(),
+            pick_subject: String::new(),
             likes: 0,
             queued_at_ms: 0,
             voters: HashSet::new(),
         }
     }
-
     #[test]
     fn derives_progress_from_anchor_and_clamps_to_duration() {
         let room = PersistedRoom {
@@ -485,21 +501,20 @@ mod tests {
                 "room".into(),
                 "room".into(),
                 String::new(),
-                String::new(),
+                Visibility::Public,
                 false,
             )
         };
         assert_eq!(room.playback_at(2_000).position_ms, 1_500);
         assert_eq!(room.playback_at(50_000).position_ms, 10_000);
     }
-
     #[test]
     fn expired_playback_restores_next_track() {
         let mut room = PersistedRoom::new(
             "room".into(),
             "room".into(),
             String::new(),
-            String::new(),
+            Visibility::Public,
             false,
         );
         room.current = Some(track("one", 1_000));

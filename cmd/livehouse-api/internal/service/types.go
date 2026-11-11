@@ -10,40 +10,13 @@ type ItemsResponse[T any] struct {
 }
 
 type RoomRequest struct {
-	HouseID  string `json:"houseId"`
-	Password string `json:"password"`
-}
-
-type CreateRoomRequest struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Desc     string `json:"desc"`
-	Password string `json:"password"`
-	Ultimate bool   `json:"ultimate"`
-}
-
-type CreateRoomResponse struct {
 	HouseID string `json:"houseId"`
 }
 
-type RoomInfo struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"desc"`
-	Population  int    `json:"population"`
-	CreateTime  int64  `json:"createTime"`
-	NeedPwd     bool   `json:"needPwd"`
-	Ultimate    bool   `json:"ultimate"`
-}
-
 type ProtocolUser struct {
-	Name      string `json:"name"`
-	EmailHash string `json:"emailHash"`
-}
-
-type UserProfile struct {
-	Name  string `json:"name"`
-	Email string `json:"email"`
+	Name   string `json:"name"`
+	Avatar string `json:"avatar,omitempty"`
+	Kind   string `json:"kind,omitempty"`
 }
 
 type ProtocolSong struct {
@@ -68,23 +41,20 @@ type ResolvedSong struct {
 	WebURL     string   `json:"webUrl,omitempty"`
 	URL        string   `json:"url,omitempty"`
 	Lyric      string   `json:"lyric,omitempty"`
-	Gain       *float64 `json:"gain,omitempty"` // dB, nil when unavailable
+	Gain       *float64 `json:"gain,omitempty"`
 }
 
 type Track struct {
-	Song   ProtocolSong `json:"song"`
-	User   ProtocolUser `json:"user"`
-	Likes  uint64       `json:"likes"`
-	Voters []string     `json:"voters,omitempty"`
+	Song  ProtocolSong `json:"song"`
+	User  ProtocolUser `json:"user"`
+	Likes uint64       `json:"likes"`
 }
 
 type PickRequest struct {
-	HouseID  string       `json:"houseId"`
-	Password string       `json:"password"`
-	ID       string       `json:"id"`
-	Name     string       `json:"name"`
-	Source   string       `json:"source"`
-	User     *UserProfile `json:"user"`
+	HouseID string `json:"houseId"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Source  string `json:"source"`
 }
 
 type PickResult struct {
@@ -115,9 +85,8 @@ type Playlist struct {
 }
 
 type RecommendRequest struct {
-	ID       string `json:"id"`
-	HouseID  string `json:"houseId"`
-	Password string `json:"password"`
+	ID      string `json:"id"`
+	HouseID string `json:"houseId"`
 }
 
 type ResolveRequest struct {

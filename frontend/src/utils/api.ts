@@ -1,104 +1,98 @@
 import type { RoomInfo } from '@/types'
 import type { MusicSearchResult, PickRequest, PickResult, PlaylistSearchResult, ResolvedSong, SearchRequest } from '@/types/livehouse-protocol'
 import { roomStore } from '@/stores/room-store'
-import { getAppConfig } from './config'
-import { applyEnvironment } from './environment'
+import { authFetch, publicFetch } from './api-client'
 
-// 创建房间的接口类型
 export interface CreateRoomRequest {
   name: string
   desc?: string
-  needPwd: boolean
-  password?: string
+  visibility: 'public' | 'private'
 }
 
 export interface CreateRoomResponse {
   houseId: string
 }
 
-/**
- * 创建房间
- * @param roomData 房间数据
- * @returns Promise<CreateRoomResponse>
- */
-export async function createRoom(roomData: CreateRoomRequest): Promise<CreateRoomResponse> {
-  const config = getAppConfig()
-  const url = applyEnvironment(new URL('/api/house/add', config.api.baseUrl))
-
-  try {
-    const response = await fetch(url.toString(), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(roomData),
-    })
-
-    if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`)
-    }
-
-    const data = await response.json()
-    return data
-  } catch (error) {
-    console.error('创建房间失败:', error)
-    throw error
-  }
+export interface RoomCodeDetails {
+  code: string
+  url: string
+  expiresAt: number
 }
 
-/**
- * 搜索房间列表
- * @param keyword 搜索关键词（可选）
- * @returns Promise<RoomSearchResponse>
- */
+export interface RoomCodePreview {
+  houseId: string
+  name: string
+  desc: string
+  visibility: 'private'
+  expiresAt: number
+}
+
+async function parseResponse<T>(response: Response): Promise<T> {
+  const body = await response.json().catch(() => ({}))
+  if (!response.ok)
+    throw new Error(body?.error || `请求失败 (HTTP ${response.status})`)
+  return body as T
+}
+
+export async function createRoom(roomData: CreateRoomRequest): Promise<CreateRoomResponse> {
+  const response = await authFetch('/api/house/add', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(roomData),
+  })
+  return parseResponse<CreateRoomResponse>(response)
+}
+
+function normalizeRoom(room: RoomInfo & { desc?: string }): RoomInfo {
+  return { ...room, description: room.description || room.desc || '' }
+}
+
 export async function searchRooms(keyword?: string, signal?: AbortSignal): Promise<RoomInfo[]> {
-  const config = getAppConfig()
-  const url = applyEnvironment(new URL('/api/house/search', config.api.baseUrl))
+  const query = keyword ? `?${new URLSearchParams({ keyword }).toString()}` : ''
+  const response = await authFetch(`/api/house/search${query}`, { signal })
+  const rooms = await parseResponse<(RoomInfo & { desc?: string })[]>(response)
+  return rooms.map(normalizeRoom)
+}
 
-  if (keyword) {
-    url.searchParams.append('keyword', keyword)
-  }
+export async function getRoom(id: string): Promise<RoomInfo> {
+  const room = await parseResponse<RoomInfo & { desc?: string }>(await authFetch(`/api/house/${encodeURIComponent(id)}`))
+  return normalizeRoom(room)
+}
 
-  try {
-    const response = await fetch(url.toString(), {
-      method: 'GET',
-      signal,
-      headers: {
-        'Content-Type': 'application/json',
-      },
-    })
+export async function deleteRoom(id: string): Promise<void> {
+  const response = await authFetch(`/api/house/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  return parseResponse(response)
+}
 
-    if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`)
-    }
+export async function getRoomCode(roomId: string): Promise<RoomCodeDetails> {
+  const response = await authFetch(`/api/house/${encodeURIComponent(roomId)}/code`)
+  return parseResponse(response)
+}
 
-    const data = await response.json()
+export async function previewRoomCode(code: string): Promise<RoomCodePreview> {
+  const response = await publicFetch(`/api/house/codes/${encodeURIComponent(code)}`, { referrerPolicy: 'no-referrer' })
+  return parseResponse<RoomCodePreview>(response)
+}
 
-    return data as RoomInfo[]
-  } catch (error) {
-    console.error('搜索房间失败:', error)
-    throw error
-  }
+export async function acceptRoomCode(code: string): Promise<CreateRoomResponse> {
+  const response = await authFetch(`/api/house/codes/${encodeURIComponent(code)}/accept`, {
+    method: 'POST',
+    referrerPolicy: 'no-referrer',
+  })
+  return parseResponse<CreateRoomResponse>(response)
 }
 
 function roomCredentials() {
-  return {
-    houseId: roomStore.state.id,
-    password: roomStore.getCurrentPassword() ?? '',
-  }
+  return { houseId: roomStore.state.id }
 }
 
 async function postMusic<T>(path: string, data: object): Promise<T> {
-  const url = applyEnvironment(new URL(path, getAppConfig().api.baseUrl))
-  const response = await fetch(url, {
+  const response = await authFetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...roomCredentials(), ...data }),
   })
-  const body = await response.json()
-  if (!response.ok)
-    throw new Error(body?.error || `HTTP ${response.status}`)
-  return body as T
+  return parseResponse<T>(response)
 }
 
 export function searchMusic(request: SearchRequest): Promise<MusicSearchResult> {

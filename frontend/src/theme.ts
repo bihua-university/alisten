@@ -1,5 +1,5 @@
 import type { TextStyle, ViewStyle } from 'nsh'
-import { colorScheme, reduceMotion, windowSize } from 'nsh'
+import { reduceMotion, windowSize } from 'nsh'
 import { performanceStore } from '@/stores/performance-store'
 import { performanceRevision, uiFontSize } from '@/utils/ui-settings'
 
@@ -18,29 +18,11 @@ export const inputBorder = '#414148'
 export const selected = '#3b3b3e'
 export const accent = '#203320'
 export const destructive = '#ff929a'
+export const destructiveAction = '#dc2626'
 export const success = '#8cc9a5'
 export const warning = '#eac17b'
 
-export function palette(scheme: 'light' | 'dark' = colorScheme()) {
-  if (scheme === 'light') {
-    return {
-      background: '#ffffff',
-      foreground: '#202024',
-      muted: '#64646e',
-      subtle: '#71717b',
-      surface: '#f3f3f6',
-      surfaceHover: '#ededf0',
-      popover: '#ffffff',
-      input: '#f3f3f6',
-      inputFocused: '#ffffff',
-      border: '#e6e6eb',
-      inputBorder: '#d4d4dc',
-      selected: '#e4e4e8',
-      accent: '#e7f6e7',
-      toast: '#ffffff',
-      destructive: '#b22638',
-    }
-  }
+export function palette() {
   return {
     background: '#1c1c1e',
     foreground,
@@ -48,6 +30,7 @@ export function palette(scheme: 'light' | 'dark' = colorScheme()) {
     subtle,
     surface,
     surfaceHover,
+    group: '#1F1F1F',
     popover: '#242427',
     input,
     inputFocused: '#303034',
@@ -57,6 +40,7 @@ export function palette(scheme: 'light' | 'dark' = colorScheme()) {
     accent,
     toast: '#303034',
     destructive,
+    destructiveAction,
   }
 }
 

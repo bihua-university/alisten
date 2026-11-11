@@ -1,4 +1,9 @@
-use std::{convert::Infallible, sync::Arc};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -8,32 +13,64 @@ use hyper::{body::Incoming as HyperIncoming, upgrade::Upgraded};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, RwLock, Semaphore};
 use tokio_tungstenite::{
-    tungstenite::{handshake::derive_accept_key, protocol::Role, Message},
+    tungstenite::{handshake::derive_accept_key, protocol::Role as WebSocketRole, Message},
     WebSocketStream,
 };
 use tower::service_fn;
 
 use crate::{
-    model::{now_ms, PersistedRoom, PlayMode, Track, User},
+    auth::{AuthMode, Principal, SharedAuthenticator},
+    model::{now_ms, PlayMode, Track, User},
     protocol::{
         event, json_response, sync_required, ErrorCode, HttpResponse, Incoming, LivehouseError,
     },
-    room::{guest_user, lag_is_fatal, Room, RoomManager},
+    room::{lag_is_fatal, Room, RoomManager, Session},
     store::RedisStore,
 };
 
 type HyperRequest = Request<HyperIncoming>;
 type Socket = WebSocketStream<TokioIo<Upgraded>>;
 
+#[derive(Default)]
+pub struct EntryLimiter {
+    windows: Mutex<HashMap<String, (Instant, u32)>>,
+}
+
+impl EntryLimiter {
+    fn allow(&self, key: String, limit: u32) -> bool {
+        let now = Instant::now();
+        let mut windows = self.windows.lock().expect("entry limiter lock");
+        if windows.len() > 10_000 {
+            windows
+                .retain(|_, (started, _)| now.duration_since(*started) < Duration::from_secs(3600));
+        }
+        let (started, count) = windows.entry(key).or_insert((now, 0));
+        if now.duration_since(*started) >= Duration::from_secs(60) {
+            *started = now;
+            *count = 0;
+        }
+        if *count >= limit {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub rooms: Arc<RoomManager>,
+    pub auth: SharedAuthenticator,
     pub internal_token: Option<Arc<str>>,
     pub node_id: Arc<str>,
     pub store: Arc<RedisStore>,
     pub http: reqwest::Client,
+    pub allowed_origins: Arc<Vec<String>>,
+    pub allow_no_origin: bool,
+    pub limiter: Arc<EntryLimiter>,
 }
 
 pub fn router(
@@ -64,25 +101,55 @@ pub fn router(
 #[derive(Default)]
 struct ConnectQuery {
     room_id: String,
-    password: String,
 }
 
-fn connect_query(request: &HyperRequest) -> ConnectQuery {
+fn connect_query(request: &HyperRequest) -> Result<ConnectQuery, LivehouseError> {
     let mut query = ConnectQuery::default();
     for (key, value) in
         url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
     {
         match key.as_ref() {
             "roomId" | "houseId" => query.room_id = value.into_owned(),
-            "password" | "housePwd" => query.password = value.into_owned(),
+            "password" | "housePwd" => {
+                return Err(LivehouseError::invalid("房间密码已移除，请升级客户端"))
+            }
             _ => {}
         }
     }
-    query
+    if query.room_id.is_empty() || query.room_id.len() > 128 {
+        return Err(LivehouseError::invalid("房间 ID 无效"));
+    }
+    Ok(query)
+}
+
+fn check_origin(state: &AppState, headers: &HeaderMap) -> Result<(), LivehouseError> {
+    let origin = headers
+        .get(http::header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    match origin {
+        Some(origin)
+            if state
+                .allowed_origins
+                .iter()
+                .any(|allowed| allowed == origin) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(LivehouseError::new(
+            ErrorCode::Forbidden,
+            "WebSocket Origin 不在允许列表中",
+        )),
+        None if state.allow_no_origin => Ok(()),
+        None => Err(LivehouseError::new(
+            ErrorCode::Forbidden,
+            "WebSocket 请求缺少 Origin",
+        )),
+    }
 }
 
 async fn websocket(state: AppState, request: HyperRequest) -> Result<HttpResponse, LivehouseError> {
-    let query = connect_query(&request);
+    let query = connect_query(&request)?;
+    check_origin(&state, request.headers())?;
     let (owner, _) = state
         .store
         .assigned_node(&query.room_id, &state.node_id)
@@ -91,15 +158,20 @@ async fn websocket(state: AppState, request: HyperRequest) -> Result<HttpRespons
     if owner != state.node_id.as_ref() {
         return Err(LivehouseError::unavailable("房间归属其他 livehouse 节点"));
     }
-    let room = state
-        .rooms
-        .authenticate(&query.room_id, &query.password)
-        .await?;
     let key = request
         .headers()
         .get(http::header::SEC_WEBSOCKET_KEY)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| LivehouseError::invalid("缺少 WebSocket key"))?
+        .to_owned();
+    let client_ip = request
+        .headers()
+        .get("X-Forwarded-For")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown")
         .to_owned();
     let response = Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -114,10 +186,13 @@ async fn websocket(state: AppState, request: HyperRequest) -> Result<HttpRespons
     tokio::spawn(async move {
         match hyper::upgrade::on(request).await {
             Ok(upgraded) => {
-                let socket =
-                    WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None)
-                        .await;
-                serve_websocket(socket, room).await;
+                let socket = WebSocketStream::from_raw_socket(
+                    TokioIo::new(upgraded),
+                    WebSocketRole::Server,
+                    None,
+                )
+                .await;
+                serve_websocket(state, socket, query.room_id, client_ip).await;
             }
             Err(error) => tracing::warn!(%error, "WebSocket upgrade failed"),
         }
@@ -125,28 +200,154 @@ async fn websocket(state: AppState, request: HyperRequest) -> Result<HttpRespons
     Ok(response)
 }
 
-async fn serve_websocket(socket: Socket, room: Arc<Room>) {
-    let member_id = rand::random::<u64>();
-    let user = guest_user();
-    let (mut events, snapshot) = match room.join(member_id, user.clone()).await {
-        Ok(joined) => joined,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthenticateRequest {
+    #[serde(default)]
+    access_token: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default, rename = "clientTimeMs")]
+    _client_time_ms: u64,
+}
+
+async fn authenticate_socket(
+    state: &AppState,
+    room_id: &str,
+    input: AuthenticateRequest,
+) -> Result<(Arc<Room>, Session), LivehouseError> {
+    let principal = if input.access_token.is_empty() {
+        if state.auth.mode() == AuthMode::Required {
+            return Err(LivehouseError::new(
+                ErrorCode::Unauthenticated,
+                "必须登录后进入房间",
+            ));
+        }
+        None
+    } else {
+        Some(state.auth.authenticate(&input.access_token).await?)
+    };
+    let (room, session) = state.rooms.authenticate(room_id, principal).await?;
+    if session.user.kind == crate::model::UserKind::Guest && input.display_name.is_some() {
+        let mut session = session;
+        let user = User::from_guest_profile(input.display_name.unwrap_or_default(), &session.user)?;
+        session.user = user;
+        return Ok((room, session));
+    }
+    Ok((room, session))
+}
+
+async fn first_message(
+    receiver: &mut futures_util::stream::SplitStream<Socket>,
+) -> Result<Incoming, LivehouseError> {
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.next())
+        .await
+        .map_err(|_| LivehouseError::new(ErrorCode::Unauthenticated, "认证超时"))?
+        .ok_or_else(|| LivehouseError::new(ErrorCode::Unauthenticated, "连接已关闭"))?
+        .map_err(|_| LivehouseError::new(ErrorCode::Unauthenticated, "读取认证消息失败"))?;
+    let raw = match message {
+        Message::Text(raw) if raw.len() <= 16 * 1024 => raw,
+        _ => {
+            return Err(LivehouseError::invalid(
+                "首帧必须是不超过 16 KiB 的认证文本消息",
+            ))
+        }
+    };
+    let incoming: Incoming = serde_json::from_str(&raw)
+        .map_err(|_| LivehouseError::new(ErrorCode::InvalidMessage, "认证消息格式错误"))?;
+    incoming.validate()?;
+    if incoming.message_type != "session.authenticate" {
+        return Err(LivehouseError::new(
+            ErrorCode::Unauthenticated,
+            "必须先完成 session.authenticate",
+        ));
+    }
+    Ok(incoming)
+}
+
+async fn serve_websocket(state: AppState, socket: Socket, room_id: String, client_ip: String) {
+    let (mut sender, mut receiver) = socket.split();
+    let first = match first_message(&mut receiver).await {
+        Ok(message) => message,
         Err(error) => {
-            let (mut sender, _) = socket.split();
             let _ = sender
                 .send(Message::Text(
                     event("protocol.error", error).to_string().into(),
                 ))
                 .await;
+            let _ = sender.send(Message::Close(None)).await;
             return;
         }
     };
-    let (mut sender, mut receiver) = socket.split();
+    let input: AuthenticateRequest = match serde_json::from_value(first.data.clone()) {
+        Ok(input) => input,
+        Err(_) => {
+            let _ = sender
+                .send(Message::Text(
+                    first
+                        .failure(&LivehouseError::invalid("认证数据格式错误"))
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            return;
+        }
+    };
+    let member_id = rand::random::<u64>();
+    let (room, session) = match authenticate_socket(&state, &room_id, input).await {
+        Ok(authenticated) => authenticated,
+        Err(error) => {
+            if !state.limiter.allow(format!("auth-failed:{client_ip}"), 20) {
+                let error =
+                    LivehouseError::new(ErrorCode::RateLimited, "认证失败次数过多，请稍后再试");
+                let _ = sender
+                    .send(Message::Text(first.failure(&error).to_string().into()))
+                    .await;
+            } else {
+                let _ = sender
+                    .send(Message::Text(first.failure(&error).to_string().into()))
+                    .await;
+            }
+            let _ = sender.send(Message::Close(None)).await;
+            return;
+        }
+    };
+    if session.user.kind == crate::model::UserKind::Guest
+        && !state.limiter.allow(format!("guest:{client_ip}"), 10)
+    {
+        let error = LivehouseError::new(ErrorCode::RateLimited, "游客进入次数过多，请稍后再试");
+        let _ = sender
+            .send(Message::Text(first.failure(&error).to_string().into()))
+            .await;
+        let _ = sender.send(Message::Close(None)).await;
+        return;
+    }
+    let (mut events, snapshot) = match room.join(member_id, session.clone()).await {
+        Ok(joined) => joined,
+        Err(error) => {
+            let _ = sender
+                .send(Message::Text(first.failure(&error).to_string().into()))
+                .await;
+            return;
+        }
+    };
+    let authenticated = first.response(json!({
+        "memberId": member_id,
+        "principal": { "kind": session.user.kind, "name": session.user.name, "avatar": session.user.avatar },
+        "role": session.role,
+        "roomSessionExpiresAt": session.expires_at,
+        "serverTimeMs": now_ms(),
+    }));
     if sender
-        .send(Message::Text(
-            event("room.snapshot", snapshot).to_string().into(),
-        ))
+        .send(Message::Text(authenticated.to_string().into()))
         .await
         .is_err()
+        || sender
+            .send(Message::Text(
+                event("room.snapshot", snapshot).to_string().into(),
+            ))
+            .await
+            .is_err()
     {
         room.leave(member_id).await;
         return;
@@ -155,7 +356,10 @@ async fn serve_websocket(socket: Socket, room: Arc<Room>) {
     let (outbound, mut outgoing) = mpsc::channel::<Value>(128);
     let writer = tokio::spawn(async move {
         while let Some(message) = outgoing.recv().await {
-            let is_close = message["type"] == "room.closed";
+            let close = matches!(
+                message["type"].as_str(),
+                Some("room.closed" | "session.revoked")
+            );
             if sender
                 .send(Message::Text(message.to_string().into()))
                 .await
@@ -163,13 +367,12 @@ async fn serve_websocket(socket: Socket, room: Arc<Room>) {
             {
                 break;
             }
-            if is_close {
+            if close {
                 let _ = sender.send(Message::Close(None)).await;
                 break;
             }
         }
     });
-
     let event_output = outbound.clone();
     let event_task = tokio::spawn(async move {
         let mut lagged = 0;
@@ -179,7 +382,15 @@ async fn serve_websocket(socket: Socket, room: Arc<Room>) {
                     let Ok(message) = serde_json::from_str::<Value>(&raw) else {
                         continue;
                     };
-                    let close = message["type"] == "room.closed";
+                    if message["type"] == "session.revoked"
+                        && message["data"]["memberId"].as_u64() != Some(member_id)
+                    {
+                        continue;
+                    }
+                    let close = matches!(
+                        message["type"].as_str(),
+                        Some("room.closed" | "session.revoked")
+                    );
                     if event_output.try_send(message).is_err() {
                         break;
                     }
@@ -202,7 +413,7 @@ async fn serve_websocket(socket: Socket, room: Arc<Room>) {
         }
     });
 
-    let current_user = Arc::new(RwLock::new(user));
+    let current_session = Arc::new(RwLock::new(session));
     let pending = Arc::new(Semaphore::new(16));
     while let Some(message) = receiver.next().await {
         let raw = match message {
@@ -240,19 +451,49 @@ async fn serve_websocket(socket: Socket, room: Arc<Room>) {
             continue;
         };
         let output = outbound.clone();
+        let state = state.clone();
         let room = room.clone();
-        let user = current_user.clone();
+        let session = current_session.clone();
+        let room_id = room_id.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let response = match execute(
-                &room,
-                &user,
-                Some(member_id),
-                &message.message_type,
-                message.data.clone(),
-            )
-            .await
-            {
+            let response = if message.message_type == "session.reauthenticate" {
+                match decode_data::<AuthenticateRequest>(message.data.clone()) {
+                    Ok(input) => match authenticate_socket(&state, &room_id, input).await {
+                        Ok((_, next)) => {
+                            let subject = session.read().await.subject.clone();
+                            match room.reauthenticate(member_id, next, &subject).await {
+                                Ok(next) => {
+                                    *session.write().await = next.clone();
+                                    Ok(
+                                        json!({ "memberId": member_id, "role": next.role, "roomSessionExpiresAt": next.expires_at, "serverTimeMs": now_ms() }),
+                                    )
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    },
+                    Err(error) => Err(error),
+                }
+            } else {
+                if session.read().await.expires_at <= now_ms() {
+                    Err(LivehouseError::new(
+                        ErrorCode::Unauthenticated,
+                        "房间会话已过期，请重新认证",
+                    ))
+                } else {
+                    execute(
+                        &room,
+                        &session,
+                        Some(member_id),
+                        &message.message_type,
+                        message.data.clone(),
+                    )
+                    .await
+                }
+            };
+            let response = match response {
                 Ok(data) => message.response(data),
                 Err(error) => message.failure(&error),
             };
@@ -265,17 +506,17 @@ async fn serve_websocket(socket: Socket, room: Arc<Room>) {
     writer.abort();
 }
 
+fn decode_data<T: serde::de::DeserializeOwned>(data: Value) -> Result<T, LivehouseError> {
+    serde_json::from_value(data).map_err(|_| LivehouseError::invalid("请求数据格式错误"))
+}
+
 async fn execute(
     room: &Arc<Room>,
-    current_user: &Arc<RwLock<User>>,
+    current_session: &Arc<RwLock<Session>>,
     member_id: Option<u64>,
     operation: &str,
     data: Value,
 ) -> Result<Value, LivehouseError> {
-    fn decode<T: serde::de::DeserializeOwned>(data: Value) -> Result<T, LivehouseError> {
-        serde_json::from_value(data).map_err(|_| LivehouseError::invalid("请求数据格式错误"))
-    }
-
     match operation {
         "clock.ping" => {
             #[derive(Deserialize)]
@@ -283,12 +524,10 @@ async fn execute(
             struct Ping {
                 client_time_ms: u64,
             }
-            let ping: Ping = decode(data)?;
-            Ok(json!({
-                "clientTimeMs": ping.client_time_ms,
-                "serverTimeMs": now_ms(),
-                "queueChecksum": room.queue_checksum().await,
-            }))
+            let ping: Ping = decode_data(data)?;
+            Ok(
+                json!({ "clientTimeMs": ping.client_time_ms, "serverTimeMs": now_ms(), "queueChecksum": room.queue_checksum().await }),
+            )
         }
         "room.sync" => Ok(json!(room.snapshot().await)),
         "chat.send" => {
@@ -296,8 +535,8 @@ async fn execute(
             struct Chat {
                 content: String,
             }
-            let chat: Chat = decode(data)?;
-            room.chat(current_user.read().await.clone(), chat.content)
+            let chat: Chat = decode_data(data)?;
+            room.chat(current_session.read().await.user.clone(), chat.content)
                 .await?;
             Ok(json!({}))
         }
@@ -307,21 +546,18 @@ async fn execute(
             struct Update {
                 name: String,
                 #[serde(default)]
-                email: String,
-                #[serde(default)]
                 client_time_ms: u64,
             }
             let member_id =
                 member_id.ok_or_else(|| LivehouseError::invalid("仅 WebSocket 成员可更新资料"))?;
-            let update: Update = decode(data)?;
-            let user = User::from_profile(update.name, &update.email, "已连接")?;
+            let update: Update = decode_data(data)?;
+            let current = current_session.read().await.user.clone();
+            let user = User::from_guest_profile(update.name, &current)?;
             room.update_user(member_id, user.clone()).await?;
-            *current_user.write().await = user.clone();
-            Ok(json!({
-                "user": user,
-                "clientTimeMs": update.client_time_ms,
-                "serverTimeMs": now_ms(),
-            }))
+            current_session.write().await.user = user.clone();
+            Ok(
+                json!({ "user": user, "clientTimeMs": update.client_time_ms, "serverTimeMs": now_ms() }),
+            )
         }
         "queue.enqueue" => {
             if member_id.is_some() {
@@ -330,41 +566,31 @@ async fn execute(
                     "点歌请使用 livehouse-api HTTP API",
                 ));
             }
-            let track: Track = decode(data)?;
+            let track: Track = decode_data(data)?;
             if track.song.id.trim().is_empty() || track.song.duration_ms == 0 {
                 return Err(LivehouseError::invalid("准备好的歌曲数据不完整"));
             }
-            let result = crate::model::PickResult {
-                id: track.song.id.clone(),
-                name: track.song.name.clone(),
-                artist: if track.song.artist.is_empty() {
-                    "unknown".to_owned()
-                } else {
-                    track.song.artist.clone()
-                },
-                source: track.song.source,
-            };
-            room.enqueue(track).await?;
+            let session = current_session.read().await.clone();
+            let result = room.enqueue(track, &session).await?;
             Ok(json!(result))
         }
         "queue.remove" => {
-            let removed = room.remove(decode(data)?).await?;
+            let session = current_session.read().await.clone();
+            let removed = room.remove(decode_data(data)?, &session).await?;
             if member_id.is_some() {
-                room.chat(
-                    current_user.read().await.clone(),
-                    format!("删除音乐 {}", removed.song.name),
-                )
-                .await?;
+                room.chat(session.user, format!("删除音乐 {}", removed.song.name))
+                    .await?;
             }
-            Ok(json!({
-                "id": removed.song.id,
-                "source": removed.song.source,
-                "name": removed.song.name,
-            }))
+            Ok(
+                json!({ "id": removed.song.id, "source": removed.song.source, "name": removed.song.name }),
+            )
         }
-        "queue.like" => Ok(json!(room.like(decode(data)?).await?)),
+        "queue.like" => Ok(json!(room.like(decode_data(data)?).await?)),
         "queue.get" => Ok(json!(room.queue().await)),
-        "playback.skipVote" => Ok(json!(room.vote(current_user.read().await.clone()).await?)),
+        "playback.skipVote" => Ok(json!(
+            room.vote(current_session.read().await.subject.clone())
+                .await?
+        )),
         "playback.get" => Ok(json!(room.playback().await)),
         "settings.get" => Ok(json!(room.settings().await)),
         "settings.set" => {
@@ -373,9 +599,10 @@ async fn execute(
             struct Settings {
                 play_mode: Option<PlayMode>,
             }
-            let settings: Settings = decode(data)?;
+            let settings: Settings = decode_data(data)?;
             if let Some(mode) = settings.play_mode {
-                Ok(json!(room.set_play_mode(mode).await?))
+                let session = current_session.read().await.clone();
+                Ok(json!(room.set_play_mode(mode, &session).await?))
             } else {
                 Ok(json!(room.settings().await))
             }
@@ -395,27 +622,16 @@ struct RpcRequest {
     operation: String,
     #[serde(default)]
     room_id: String,
-    #[serde(default)]
-    password: String,
     #[serde(default = "empty_data")]
     data: Value,
 }
-
 fn empty_data() -> Value {
     json!({})
 }
 
 #[derive(Deserialize)]
-struct CreateRoom {
-    #[serde(default)]
+struct EnsureRoom {
     id: Option<String>,
-    name: String,
-    #[serde(default, alias = "description")]
-    desc: String,
-    #[serde(default)]
-    password: String,
-    #[serde(default)]
-    ultimate: bool,
 }
 
 async fn rpc(state: AppState, request: HyperRequest) -> Result<HttpResponse, LivehouseError> {
@@ -428,10 +644,7 @@ async fn rpc(state: AppState, request: HyperRequest) -> Result<HttpResponse, Liv
         .to_bytes();
     let request: RpcRequest = serde_json::from_slice(&body)
         .map_err(|_| LivehouseError::invalid("RPC 请求数据格式错误"))?;
-    if !matches!(
-        request.operation.as_str(),
-        "room.create" | "room.ensure" | "room.list"
-    ) {
+    if !matches!(request.operation.as_str(), "room.ensure" | "room.list") {
         let (owner, address) = state
             .store
             .assigned_node(&request.room_id, &state.node_id)
@@ -444,6 +657,13 @@ async fn rpc(state: AppState, request: HyperRequest) -> Result<HttpResponse, Liv
                 .json(&request);
             if let Some(token) = &state.internal_token {
                 outgoing = outgoing.bearer_auth(token);
+            }
+            if let Some(credential) = parts
+                .headers
+                .get("X-Alisten-Credential")
+                .and_then(|value| value.to_str().ok())
+            {
+                outgoing = outgoing.header("X-Alisten-Credential", credential);
             }
             let response = outgoing.send().await.map_err(|error| {
                 LivehouseError::unavailable(format!("RPC 节点转发失败: {error}"))
@@ -462,75 +682,61 @@ async fn rpc(state: AppState, request: HyperRequest) -> Result<HttpResponse, Liv
         }
     }
     let data = match request.operation.as_str() {
-        "room.create" | "room.ensure" => {
-            let mut create: CreateRoom = decode_rpc(request.data)?;
-            if request.operation == "room.ensure" {
-                if create.id.is_none() {
-                    return Err(LivehouseError::invalid("持久化房间必须指定 ID"));
-                }
-                create.ultimate = true;
-            }
-            let room = state
-                .rooms
-                .create_room(PersistedRoom::new(
-                    create
-                        .id
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                    create.name,
-                    create.desc,
-                    create.password,
-                    create.ultimate,
-                ))
-                .await?;
-            json!(room)
+        "room.ensure" => {
+            let create: EnsureRoom = decode_rpc(request.data)?;
+            let room_id = create
+                .id
+                .ok_or_else(|| LivehouseError::invalid("配置房间必须指定 ID"))?;
+            json!(state.rooms.ensure(&room_id).await?.info().await)
         }
         "room.list" => json!(state.rooms.list().await?),
-        "room.enter" => {
-            let room = state
-                .rooms
-                .authenticate(&request.room_id, &request.password)
-                .await?;
-            json!(room.info().await)
+        "room.policy.invalidate" => {
+            state.rooms.refresh_policy(&request.room_id).await?;
+            json!({})
+        }
+        "room.delete" => {
+            state.rooms.delete_room(&request.room_id).await?;
+            json!({})
         }
         _ => {
-            let room = state
-                .rooms
-                .authenticate(&request.room_id, &request.password)
-                .await?;
-            let user = match request.data.get("user").cloned() {
-                Some(value) => {
-                    #[derive(Deserialize)]
-                    #[serde(rename_all = "camelCase")]
-                    struct LegacyUser {
-                        name: String,
-                        #[serde(default)]
-                        email: String,
-                        #[serde(default)]
-                        email_hash: String,
-                    }
-                    let user: LegacyUser = decode_rpc(value)?;
-                    if user.email_hash.is_empty() && !user.email.is_empty() {
-                        User::from_profile(user.name, &user.email, "HTTP API")?
-                    } else {
-                        User {
-                            name: user.name,
-                            email_hash: user.email_hash,
-                        }
-                    }
+            let credential = parts
+                .headers
+                .get("X-Alisten-Credential")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            let principal = if credential.is_empty() {
+                if state.auth.mode() == AuthMode::Required {
+                    return Err(LivehouseError::new(
+                        ErrorCode::Unauthenticated,
+                        "必须登录后执行此操作",
+                    ));
                 }
-                None => User {
-                    name: "HTTP API".to_owned(),
-                    email_hash: String::new(),
-                },
+                let display_name = request
+                    .data
+                    .get("user")
+                    .and_then(|user| user.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                Some(Principal::guest(display_name)?)
+            } else {
+                Some(state.auth.authenticate(credential).await?)
             };
-            execute(
-                &room,
-                &Arc::new(RwLock::new(user)),
-                None,
-                &request.operation,
-                request.data,
-            )
-            .await?
+            let (room, session) = state
+                .rooms
+                .authenticate(&request.room_id, principal)
+                .await?;
+            if request.operation == "room.enter" {
+                json!(room.info().await)
+            } else {
+                execute(
+                    &room,
+                    &Arc::new(RwLock::new(session)),
+                    None,
+                    &request.operation,
+                    request.data,
+                )
+                .await?
+            }
         }
     };
     Ok(json_response(
@@ -551,7 +757,7 @@ fn check_internal_token(state: &AppState, headers: &HeaderMap) -> Result<(), Liv
         .get(http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|token| token == expected.as_ref());
+        .is_some_and(|token| token.as_bytes().ct_eq(expected.as_bytes()).into());
     if authorized {
         Ok(())
     } else {
@@ -559,5 +765,20 @@ fn check_internal_token(state: &AppState, headers: &HeaderMap) -> Result<(), Liv
             ErrorCode::Unauthorized,
             "内部 API 鉴权失败",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_entry_limit_is_per_ip() {
+        let limiter = EntryLimiter::default();
+        for _ in 0..10 {
+            assert!(limiter.allow("guest:one".into(), 10));
+        }
+        assert!(!limiter.allow("guest:one".into(), 10));
+        assert!(limiter.allow("guest:two".into(), 10));
     }
 }

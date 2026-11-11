@@ -15,7 +15,7 @@ export function SelectField(props: {
 }) {
   const open = signal(false)
   const anchorWidth = signal(0)
-  const colors = palette('dark')
+  const colors = palette()
   let anchor: ViewRef | undefined
   effect(() => {
     if (props.disabled)

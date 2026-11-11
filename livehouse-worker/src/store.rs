@@ -64,6 +64,19 @@ impl RedisStore {
         Ok(())
     }
 
+    pub async fn cached_jwks(&self) -> Result<Option<String>> {
+        let mut connection = self.connection.clone();
+        Ok(connection.get(format!("{}:auth:jwks", self.prefix)).await?)
+    }
+
+    pub async fn cache_jwks(&self, raw: &str) -> Result<()> {
+        let mut connection = self.connection.clone();
+        connection
+            .set_ex::<_, _, ()>(format!("{}:auth:jwks", self.prefix), raw, 604_800)
+            .await?;
+        Ok(())
+    }
+
     pub async fn assigned_node(&self, room_id: &str, node_id: &str) -> Result<(String, String)> {
         let script = Script::new(
             r#"

@@ -7,29 +7,51 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/bihua-university/alisten/cmd/livehouse-api/internal/config"
 	"github.com/bihua-university/alisten/cmd/livehouse-api/internal/rpc/musichub"
 	"github.com/bihua-university/alisten/cmd/livehouse-api/internal/service"
+	"github.com/bihua-university/alisten/internal/auth"
 	"github.com/bihua-university/alisten/internal/logx"
 	"github.com/bihua-university/alisten/internal/nacos"
 	livehouseRPC "github.com/bihua-university/alisten/internal/rpc/livehouse"
 )
 
-func discoverMusichubOnce(ctx context.Context) (string, error) {
-	if namespace := strings.TrimSpace(os.Getenv("MUSICHUB_NACOS_NAMESPACE")); namespace != "" {
-		return nacos.DiscoverInNamespace(ctx, "musichub", namespace)
-	}
-	return nacos.Discover(ctx, "musichub")
+// port is fixed so the deployment manifest, the Nacos registration and the
+// gateway discovery always agree.
+const port = "8081"
+
+// userResolver discovers livehouse-user and keeps the last known address so a
+// transient Nacos outage does not break token verification.
+type userResolver struct {
+	mu      sync.Mutex
+	address string
 }
 
-func discoverMusichub(ctx context.Context) (string, error) {
+func (r *userResolver) Resolve() (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	address, err := nacos.Discover(ctx, "livehouse-user")
+	if err != nil {
+		if r.address != "" {
+			logx.Warnf("discover livehouse-user: %v; keeping %s", err, r.address)
+			return r.address, nil
+		}
+		return "", err
+	}
+	r.address = "http://" + address
+	return r.address, nil
+}
+
+func discoverMusichub(ctx context.Context, discover musichub.DiscoverFunc) (string, error) {
 	for {
-		address, err := discoverMusichubOnce(ctx)
+		address, err := discover(ctx)
 		if err == nil {
 			return address, nil
 		}
@@ -47,29 +69,60 @@ func main() {
 	if err := nacos.Init("livehouse-api"); err != nil {
 		logx.Fatal("initialize Nacos:", err)
 	}
-	debug := debugMode()
-	logx.SetDebug(debug)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	settings := config.Load(ctx)
+	logx.SetDebug(settings.API.Debug)
+	if settings.API.DatabaseURL == "" {
+		logx.Fatal("livehouse config: api.databaseUrl is required")
+	}
+	if settings.API.WorkerURL == "" {
+		logx.Fatal("livehouse config: api.workerUrl is required")
+	}
+	if settings.API.PublicBaseURL == "" {
+		logx.Warn("livehouse config: api.publicBaseUrl is empty; invitation links will be relative")
+	}
+
+	discoverMusic := func(ctx context.Context) (string, error) {
+		if namespace := strings.TrimSpace(settings.API.MusichubNamespace); namespace != "" {
+			return nacos.DiscoverInNamespace(ctx, "musichub", namespace)
+		}
+		return nacos.Discover(ctx, "musichub")
+	}
 	discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, 30*time.Second)
-	address, err := discoverMusichub(discoveryCtx)
+	address, err := discoverMusichub(discoveryCtx, discoverMusic)
 	cancelDiscovery()
 	if err != nil {
 		logx.Fatal("discover musichub:", err)
 	}
-	musicClient := musichub.NewDiscoveryClient(address, discoverMusichubOnce, 0)
+	musicClient := musichub.NewDiscoveryClient(address, discoverMusic, 0)
 	defer musicClient.Close()
 
-	livehouse := livehouseRPC.New(
-		envOr("LIVEHOUSE_API", "http://127.0.0.1:8082"),
-		&http.Client{Timeout: 3*time.Minute + 5*time.Second},
-	)
-	if err := ensurePersistentRooms(ctx, livehouse, config.ServerConfig.Get().Persist); err != nil {
-		logx.Fatal("synchronize persistent rooms:", err)
+	token := internalToken()
+	livehouse := livehouseRPC.New(settings.API.WorkerURL, token, &http.Client{Timeout: 3*time.Minute + 5*time.Second})
+	worker := service.NewWorkerClient(settings.API.WorkerURL, token)
+	store, err := service.OpenStore(ctx, settings.API.DatabaseURL)
+	if err != nil {
+		logx.Fatal("open house database:", err)
 	}
+	defer store.Close()
+	users := &userResolver{}
+	authenticator := auth.NewDiscoveringUserAuthenticator(users.Resolve, settings.Auth.Issuer, settings.Auth.Audience, settings.Auth.AccessTTL(), &http.Client{Timeout: 5 * time.Second})
+	directory := service.NewUserDirectory(users.Resolve, token, &http.Client{Timeout: 3 * time.Second})
+	houseHandler := service.NewHouseHandler(store, authenticator, worker, directory, service.Options{
+		InternalToken: token,
+		PublicBaseURL: settings.API.PublicBaseURL,
+		CORSOrigins:   settings.CORSOrigins,
+	})
+	musicHandler := service.NewHandler(musicClient, livehouse, authenticator, settings.API.Debug, settings.CORSOrigins)
+	handler := http.NewServeMux()
+	handler.Handle("/api/house/", houseHandler)
+	handler.Handle("/internal/rooms/", houseHandler)
+	handler.Handle("/readyz", houseHandler)
+	handler.Handle("/", musicHandler)
 
-	listener, err := net.Listen("tcp", ":"+port("8081"))
+	listener, err := net.Listen("tcp", ":"+port)
 	if err != nil {
 		logx.Fatal("listen livehouse-api:", err)
 	}
@@ -84,13 +137,11 @@ func main() {
 		}
 	}()
 
-	server := &http.Server{
-		Handler:           service.NewHandler(musicClient, livehouse, debug),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	serveErrors := make(chan error, 1)
 	go func() { serveErrors <- server.Serve(listener) }()
 	logx.Info("livehouse-api HTTP ", listener.Addr())
+	seedConfigRooms(ctx, store, worker, settings.API.Rooms)
 	select {
 	case <-ctx.Done():
 	case err := <-serveErrors:
@@ -106,45 +157,26 @@ func main() {
 	}
 }
 
-func envOr(name, fallback string) string {
-	if value := strings.TrimSpace(os.Getenv(name)); value != "" {
-		return value
-	}
-	return fallback
-}
-
-func port(fallback string) string { return envOr("PORT", fallback) }
-
-func debugMode() bool {
-	value := strings.TrimSpace(os.Getenv("DEBUG"))
-	if value == "" {
-		return false
-	}
-	debug, err := strconv.ParseBool(value)
-	if err != nil {
-		logx.Fatal("parse DEBUG:", err)
-	}
-	return debug
-}
-
-func ensurePersistentRooms(ctx context.Context, client *livehouseRPC.Client, rooms []config.PersistHouse) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	for _, room := range rooms {
-		for {
-			err := client.Call(ctx, "room.ensure", "", "", room, nil)
-			if err == nil {
-				break
-			}
-			logx.Error("ensure livehouse persistent room:", err)
-			timer := time.NewTimer(500 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
+// seedConfigRooms runs after the listener starts: the worker fetches the room
+// policy from this service while handling room.ensure.
+func seedConfigRooms(ctx context.Context, store *service.Store, worker *service.WorkerClient, rooms []config.Room) {
+	for _, configured := range rooms {
+		room := service.Room{ID: configured.ID, Name: configured.Name, Description: configured.Desc, Visibility: service.Public, Owner: "system:config", Ultimate: true}
+		if err := store.EnsureConfigRoom(ctx, room); err != nil {
+			logx.Fatalf("seed config room %s: %v", configured.ID, err)
+		}
+		if err := worker.EnsureRoom(ctx, room); err != nil {
+			logx.Errorf("ensure config room %s runtime: %v", configured.ID, err)
 		}
 	}
-	return nil
+}
+
+// internalToken is the secret shared with livehouse-worker and livehouse-user,
+// so it stays in the environment; every other setting lives in livehouse.json.
+func internalToken() string {
+	token := strings.TrimSpace(os.Getenv("INTERNAL_API_TOKEN"))
+	if token == "" {
+		logx.Fatal("INTERNAL_API_TOKEN is required")
+	}
+	return token
 }

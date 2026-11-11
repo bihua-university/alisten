@@ -6,11 +6,9 @@ const initialState: RoomInfo = {
   name: '听歌房',
   description: '欢迎来到听歌房！',
   population: 0,
-  needPwd: true,
+  visibility: 'public',
   ultimate: false,
 }
-
-let currentPassword: string | undefined
 
 class RoomStore extends Store<RoomInfo> {
   updateRoomInfo(newInfo: Partial<RoomInfo>) {
@@ -27,18 +25,6 @@ class RoomStore extends Store<RoomInfo> {
 
   resetRoomInfo() {
     this.setState({ ...initialState })
-  }
-
-  setCurrentPassword(password?: string) {
-    currentPassword = password
-  }
-
-  getCurrentPassword(): string | undefined {
-    return currentPassword
-  }
-
-  clearCurrentPassword() {
-    currentPassword = undefined
   }
 }
 

@@ -6,7 +6,8 @@ async function start() {
   await Promise.all([hydrateRuntime(), hydrateStorage()])
   const { appearanceStore } = await import('./src/stores/appearance-store')
   appearanceStore.applySettings()
-  const { App } = await import('./src/app')
+  const { authStore } = await import('./src/stores/auth-store')
+  const [, { App }] = await Promise.all([authStore.initialize(), import('./src/app')])
   mount(App)
 }
 

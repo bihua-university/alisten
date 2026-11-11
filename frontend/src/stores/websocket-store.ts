@@ -16,6 +16,8 @@ import { getAppConfig } from '@/utils/config'
 import { applyEnvironment } from '@/utils/environment'
 import { lifecycle } from '@/utils/lifecycle'
 import { onHostEvent } from '@/utils/runtime'
+import { localStorage } from '@/utils/storage'
+import { authStore } from './auth-store'
 import { notificationStore } from './notification-store'
 import { roomStore } from './room-store'
 import { Store } from './store-base'
@@ -82,6 +84,10 @@ let bestRoundTripMs = Number.POSITIVE_INFINITY
 class WebSocketStore extends Store<WebSocketState> {
   constructor() {
     super({ ws: null, connectionStatus: 'disconnected', isConnecting: false, reconnectAttempts: 0, connectionError: '' })
+    authStore.addEventListener('refreshed', () => {
+      if (this.state.connectionStatus === 'connected')
+        void this.reauthenticate().catch(error => notificationStore.error(error instanceof Error ? error.message : '房间会话续期失败'))
+    })
   }
 
   /**
@@ -213,6 +219,11 @@ class WebSocketStore extends Store<WebSocketState> {
       case 'room.closed':
         notificationStore.error(message.data?.message || '房间连接已关闭')
         break
+      case 'session.revoked':
+        manuallyClosed = true
+        notificationStore.error(message.data?.message || '你已被移出房间')
+        this.disconnect()
+        break
       case 'protocol.error':
         notificationStore.error(message.data?.message || '协议错误')
         break
@@ -304,12 +315,6 @@ class WebSocketStore extends Store<WebSocketState> {
     if (this.state.isConnecting || this.state.connectionStatus === 'connected')
       return
 
-    const password = roomStore.getCurrentPassword()
-    if (roomStore.state.needPwd && !password) {
-      console.warn('房间需要密码但未提供密码')
-      return
-    }
-
     this.clearReconnectTimer()
     this.revisions.clear()
     manuallyClosed = false
@@ -319,21 +324,14 @@ class WebSocketStore extends Store<WebSocketState> {
 
     try {
       const params = new URLSearchParams({ roomId: roomStore.state.id })
-      if (password)
-        params.set('password', password)
       const wsUrl = applyEnvironment(new URL('/ws', getAppConfig().websocket.url))
       wsUrl.search = new URLSearchParams([...wsUrl.searchParams, ...params]).toString()
-
-      console.log('连接 WebSocket:', wsUrl.origin, roomStore.state.id)
       const ws = new WebSocket(wsUrl.toString())
 
       ws.onopen = () => {
         if (this.state.ws !== ws || manuallyClosed)
           return
-        console.log('WebSocket 连接已建立')
-        this.setState({ connectionStatus: 'connected', isConnecting: false, reconnectAttempts: 0 })
-        if (this.state.ws === ws && !manuallyClosed)
-          this.startHeartbeat()
+        void this.authenticate(ws)
       }
 
       ws.onmessage = (event) => {
@@ -363,7 +361,48 @@ class WebSocketStore extends Store<WebSocketState> {
     }
   }
 
-  /** Initial joins keep the password dialog open until authentication succeeds. */
+  private async authenticate(ws: WebSocket) {
+    const clientTimeMs = Date.now()
+    try {
+      const accessToken = await authStore.validToken()
+      let displayName = ''
+      if (!accessToken) {
+        try {
+          displayName = JSON.parse(localStorage.getItem('alisten_nickname') || '""')
+        } catch {
+          displayName = ''
+        }
+      }
+      const session = await this.request('session.authenticate', {
+        ...(accessToken ? { accessToken } : {}),
+        ...(displayName ? { displayName } : {}),
+        clientTimeMs,
+      }, 10_000)
+      if (this.state.ws !== ws || manuallyClosed)
+        return
+      this.recordClockSample(clientTimeMs, Date.now(), session.serverTimeMs)
+      this.setState({ connectionStatus: 'connected', isConnecting: false, reconnectAttempts: 0 })
+      this.startHeartbeat()
+    } catch (reason) {
+      if (this.state.ws !== ws)
+        return
+      const error = reason instanceof RequestError ? reason : new RequestError('CLIENT_ERROR', '房间认证失败')
+      if (error.code === 'NOT_FOUND')
+        error.message = '房间不存在或需要邀请'
+      this.setState({ connectionStatus: 'error', isConnecting: false, connectionError: error.message })
+      manuallyClosed = true
+      ws.close()
+    }
+  }
+
+  async reauthenticate() {
+    const accessToken = await authStore.validToken()
+    if (!accessToken || this.state.connectionStatus !== 'connected')
+      return
+    await this.request('session.reauthenticate', { accessToken, clientTimeMs: Date.now() })
+  }
+
+  /** Initial joins stay pending until the first-frame authentication succeeds. */
   connectAndWait(): Promise<void> {
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -380,7 +419,7 @@ class WebSocketStore extends Store<WebSocketState> {
         if (this.state.connectionStatus === 'connected')
           finish()
         else if (['error', 'reconnecting', 'disconnected'].includes(this.state.connectionStatus))
-          finish(new Error('加入失败，请检查房间密码或网络后重试。'))
+          finish(new Error(this.state.connectionError || '加入失败，请检查网络或登录状态后重试。'))
       }
       timer = setTimeout(() => finish(new Error('连接房间超时，请检查网络后重试。')), 35_000)
       this.addEventListener('change', onChange)
@@ -584,8 +623,6 @@ class WebSocketStore extends Store<WebSocketState> {
         console.warn('关闭连接失败:', error)
       }
     }
-
-    roomStore.clearCurrentPassword()
   }
 
   reconnect() {

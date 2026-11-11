@@ -1,10 +1,59 @@
 # Livehouse WebSocket protocol v2
 
-livehouse 是唯一的房间状态持有者。浏览器只通过 gateway 的 `/ws` 建立 WebSocket；Go `livehouse-api` 提供 HTTP API，并通过内部 `POST /rpc` 执行房间操作。音乐搜索、歌单搜索、推荐和点歌准备均属于 HTTP 边界，不经过 WebSocket。
+livehouse-worker 是房间运行时状态持有者。`livehouse-user` 仅提供账号、登录会话、JWT/JWKS；`livehouse-api` 提供房间元数据、成员、日更房间码、权限策略和音乐 HTTP API（房间数据存 PostgreSQL）。浏览器通过 gateway 的 `/ws` 建立 WebSocket。
 
-## 连接与信封
+## HTTP 路由
 
-连接地址：`ws(s)://<gateway>/ws?roomId=<encoded-id>&password=<encoded-password>`。gateway 只解析房间 ID，根据 Redis 健康节点和房间归属转发帧。`/rpc` 与 `/internal/*` 由 gateway 直接拒绝，不能从外部访问。
+- `/api/user/*` → livehouse-user。
+- `/api/house/*`、`/api/music/*` → livehouse-api。
+- `/ws` → gateway 按 Redis 健康节点和房间归属转发到 worker。
+- `/rpc`、`/internal/*` → gateway 直接返回 404。
+
+账号注册、登录、刷新、退出、资料、改密、房间搜索/创建/详情、成员角色和日更房间码接口见根目录 `README.md`。worker 使用带内部 token 的 `GET /internal/rooms/{id}/policy` 从 livehouse-api 拉取策略。
+
+## 连接与首帧认证
+
+连接地址：`ws(s)://<gateway>/ws?roomId=<encoded-id>[&env=canary]`。URL 不包含密码或 access token；旧客户端携带 `password`/`housePwd` 会在升级前收到 400。
+
+升级后 5 秒内必须发送不超过 16 KiB 的 `session.authenticate`，认证前发送业务请求会失败，且不会收到房间快照：
+
+```json
+{
+  "version": 2,
+  "kind": "request",
+  "type": "session.authenticate",
+  "requestId": "auth-1",
+  "data": {
+    "accessToken": "可选；私有房间必填",
+    "displayName": "游客昵称，可选",
+    "clientTimeMs": 1730000000000
+  }
+}
+```
+
+worker 使用内存 + Redis 二级 JWKS 缓存（有效期 7 天）验证 Ed25519 `EdDSA` token，并加载/刷新 `RoomPolicy`。公开房间允许游客（仍受全局和房间游客开关约束），游客入口限制为 10 次/分钟/IP，认证失败限制为 20 次/分钟/IP；私有房间只允许 active 账号成员，游客和非成员统一 `NOT_FOUND`。
+
+成功后先返回认证响应，再发送 `room.snapshot`：
+
+```json
+{
+  "version": 2,
+  "kind": "response",
+  "type": "session.authenticate",
+  "requestId": "auth-1",
+  "data": {
+    "memberId": 123456789,
+    "principal": { "kind": "account", "name": "小明", "avatar": "" },
+    "role": "member",
+    "roomSessionExpiresAt": 1730021600000,
+    "serverTimeMs": 1730000000123
+  }
+}
+```
+
+公开房间会话为 6 小时，私有房间为 1 小时。token 刷新后可发送 `session.reauthenticate`，data 与首帧相同；重新认证会再次检查策略，且不能更换 subject。成员移除、房间转私有或会话到期时发送 `session.revoked` 并关闭对应连接。房间删除发送 `room.closed`。
+
+## 信封
 
 只接受不超过 64 KiB 的 UTF-8 JSON 文本帧，协议版本固定为 `2`。请求与响应通过 `requestId` 关联，不同请求可以乱序完成；每条连接最多同时处理 16 个请求。写请求超时或断线后不会自动重放。
 
@@ -15,7 +64,7 @@ livehouse 是唯一的房间状态持有者。浏览器只通过 gateway 的 `/w
 成功响应：
 
 ```json
-{"version":2,"kind":"response","type":"clock.ping","requestId":"r1","data":{"clientTimeMs":123,"serverTimeMs":456}}
+{"version":2,"kind":"response","type":"clock.ping","requestId":"r1","data":{"clientTimeMs":123,"serverTimeMs":456,"queueChecksum":"4b95f515"}}
 ```
 
 失败响应保留关联信息，`data` 为 `{}`：
@@ -24,45 +73,55 @@ livehouse 是唯一的房间状态持有者。浏览器只通过 gateway 的 `/w
 {"version":2,"kind":"response","type":"queue.remove","requestId":"r2","data":{},"error":{"code":"NOT_FOUND","message":"未找到要删除的音乐"}}
 ```
 
-无法关联请求的错误使用 `protocol.error` 事件。错误码包括 `INVALID_MESSAGE`、`UNSUPPORTED_VERSION`、`UNKNOWN_TYPE`、`INVALID_ARGUMENT`、`NOT_FOUND`、`UNAUTHORIZED`、`RATE_LIMITED`、`CONFLICT`、`PROVIDER_ERROR`、`UNAVAILABLE`、`LEASE_LOST` 和 `INTERNAL_ERROR`。
+无法关联请求的错误使用 `protocol.error`。错误码包括 `INVALID_MESSAGE`、`UNSUPPORTED_VERSION`、`UNKNOWN_TYPE`、`INVALID_ARGUMENT`、`NOT_FOUND`、`UNAUTHORIZED`、`UNAUTHENTICATED`、`FORBIDDEN`、`RATE_LIMITED`、`CONFLICT`、`PROVIDER_ERROR`、`UNAVAILABLE`、`LEASE_LOST` 和 `INTERNAL_ERROR`。
+
+| 情况 | 错误码 | HTTP/WS |
+| --- | --- | --- |
+| token 无效、过期或未认证 | `UNAUTHENTICATED` | 401 |
+| 私有房间不存在、游客或非成员 | `NOT_FOUND` | 404 |
+| 公开房间关闭游客或角色权限不足 | `FORBIDDEN` | 403 |
+| 策略不可用且无有效缓存 | `UNAVAILABLE` | 503 |
+| 房间满、连接过多或入口频限 | `RATE_LIMITED` | 429/关闭 |
 
 ## WebSocket 房间操作
 
 | type | 请求 data | 成功响应 data |
 | --- | --- | --- |
+| `session.authenticate` | `SessionAuthentication` | `AuthenticatedSession` |
+| `session.reauthenticate` | `SessionAuthentication` | 更新后的会话信息 |
 | `clock.ping` | `{ clientTimeMs }` | `{ clientTimeMs, serverTimeMs, queueChecksum }` |
 | `room.sync` | `{}` | 完整 `RoomSnapshot` |
 | `chat.send` | `{ content }` | `{}` |
-| `member.update` | `{ name, email, clientTimeMs }` | `{ user, clientTimeMs, serverTimeMs }` |
+| `member.update` | `{ name, clientTimeMs }` | `{ user, clientTimeMs, serverTimeMs }`；仅游客可调用 |
 | `queue.remove` | `{ source, id }` | `{ source, id, name }` |
 | `queue.like` | `{ source, id }` | `{ source, id, name, likes }` |
 | `queue.get` | `{}` | `{ revision, queue: QueueData }` |
 | `playback.skipVote` | `{}` | `{ currentVotes, requiredVotes, skipped }` |
 | `playback.get` | `{}` | `PlaybackData` |
 | `settings.get` | `{}` | `{ playMode }` |
-| `settings.set` | `{ playMode? }` | 完整设置；空补丁返回当前值 |
+| `settings.set` | `{ playMode? }` | 完整设置；仅 owner/admin 可修改 |
 | `members.get` | `{}` | `{ users, onlineCount }` |
 
-点歌使用 `POST /api/music/pick`，不存在 WebSocket `queue.enqueue` 请求。歌曲从开始完整播放到结束，不提供暂停、恢复或 seek；成员可通过投票切歌。`source` 为 `netease`、`qq`、`kuwo`，歌曲 ID 为字符串，时间和时长均为毫秒整数。聊天为 1–500 字符，昵称最长 80 字符，普通房间待播队列最多 10 首。
+点歌使用 `POST /api/music/pick`，不存在 WebSocket `queue.enqueue`。账号通过 `Authorization` 鉴权，游客只传 `displayName`。歌曲从开始完整播放到结束，不提供暂停、恢复或 seek。聊天为 1–500 字符，昵称最长 80 字符，普通房间待播队列最多 10 首。
+
+owner/admin 可修改队列设置和删除任意待播歌曲；账号可删除自己点的歌；游客不能删歌。投票按 subject 去重，`system`/API key 不计入资格，阈值为 `ceil(eligible/3)` 且最少 1。
 
 ## 快照、版本与广播
-
-加入房间后首先收到 `room.snapshot`：
 
 ```json
 {
   "revision": 12,
-  "room": { "id": "room-id", "name": "听歌房", "desc": "", "population": 1, "createTime": 123, "needPwd": false, "ultimate": false },
+  "room": { "id": "room-id", "name": "听歌房", "desc": "", "population": 1, "createTime": 123, "visibility": "private", "ultimate": false },
   "queue": { "items": [], "checksum": "4b95f515" },
   "playback": { "song": null, "user": null, "status": "stopped", "startedAtMs": 0, "positionMs": 0, "serverTimeMs": 456 },
-  "members": { "users": [], "onlineCount": 1 },
+  "members": { "users": [{ "name": "小明", "avatar": "", "kind": "account", "memberId": 123456789 }], "onlineCount": 1 },
   "settings": { "playMode": "sequential" },
   "chat": [],
   "serverTimeMs": 456
 }
 ```
 
-快照已经包含播放、队列、成员和设置，客户端连接后不再重复发送 `playback.get`、`queue.get`、`members.get`、`settings.get`。`revision` 在每次状态变更后递增；各领域独立丢弃旧 revision，同一 revision 可同时包含队列与播放变化。收到 `sync.required` 后请求 `room.sync`。
+`RoomInfo` 使用 `visibility`，不再有 `needPwd`。`UserSnapshot` 使用 `name/avatar/kind/memberId`，不再下发 `emailHash`。在线人数按不同 principal 计算，展示成员按 subject 去重。
 
 | event | data |
 | --- | --- |
@@ -72,45 +131,54 @@ livehouse 是唯一的房间状态持有者。浏览器只通过 gateway 的 `/w
 | `members.changed` | `{ revision, members: MembersData }` |
 | `settings.changed` | `{ revision, settings: SettingsData }` |
 | `chat.created` | `{ revision, message: ChatData }` |
-| `sync.required` | `{ reason }`，广播落后或需要全量恢复 |
-| `room.closed` | `{ reason, message }`，租约失效或房间关闭 |
+| `sync.required` | `{ reason }` |
+| `session.revoked` | `{ memberId, reason, message }` |
+| `room.closed` | `{ reason, message }` |
 | `protocol.error` | `{ code, message }` |
 
-队列只包含待播 `items`，当前歌曲由 `playback` 独立提供。`QueueItem.queuedAtMs` 在入队时由 worker 写入；worker 与客户端统一按 `likes` 降序、`queuedAtMs` 升序、`source/id` 升序排序。`add` 携带完整新增项，`remove` 只携带歌曲引用，`like` 只携带歌曲引用和最新点赞数。checksum 使用排序后队列的 `source/id/likes/queuedAtMs` 计算 32 位 FNV-1a，以 8 位十六进制字符串传输；worker 在队列变更时更新缓存，`clock.ping` 只读取缓存。客户端应用增量或收到心跳后校验不一致时，通过 `queue.get` 获取最新完整队列，单飞恢复并缓存同步期间的新增量。
+`revision` 在每次状态变更后递增；各领域独立丢弃旧 revision，同一 revision 可同时包含队列与播放变化。收到 `sync.required` 后请求 `room.sync`。
 
-`PlaybackData` 使用可推导锚点。`startedAtMs` 是服务器开始时间，`positionMs` 是根据服务器时间推导并截断到时长的进度。只在播放变更和重连快照时发送完整歌曲数据；轻量 `clock.ping` 用于时钟校准，不周期广播完整播放状态。节点恢复时自动跳过已经结束的曲目。
+队列只包含待播 `items`，当前歌曲由 `playback` 独立提供。队列按 `likes` 降序、`queuedAtMs` 升序、`source/id` 升序排序。checksum 使用排序后队列的 `source/id/likes/queuedAtMs` 计算 32 位 FNV-1a，以 8 位十六进制字符串传输。客户端校验不一致时通过 `queue.get` 单飞恢复。
+
+`PlaybackData` 使用可推导锚点。`startedAtMs` 是服务器开始时间，`positionMs` 根据服务器时间推导并截断到时长。轻量 `clock.ping` 用于时钟校准，不周期广播完整播放状态。节点恢复时自动跳过已经结束的曲目。
 
 ## 内部 RPC
 
-Go `livehouse-api` 使用 `POST /rpc`，可配置 `Authorization: Bearer <INTERNAL_API_TOKEN>`。`LIVEHOUSE_API` 只是入口；实际节点以 Redis 心跳和归属表为准，RPC 自动转发到归属节点，Nacos 不参与房间路由。
+Go 服务使用 `POST /rpc`，带 `Authorization: Bearer <INTERNAL_API_TOKEN>`。worker 入口来自 Nacos `livehouse.json` 的 `api.workerUrl`，实际节点以 Redis 心跳和归属表为准，RPC 自动转发到归属节点。
 
-响应为 `{ "version": 2, "data": ... }`，错误沿用 HTTP 状态码与 `{ "error": "..." }`。支持 `room.create`、`room.ensure`、`room.enter`、`room.list` 及房间操作，但不暴露给 gateway 外部客户端。
+响应为 `{ "version": 2, "data": ... }`。支持 `room.ensure`、`room.enter`、`room.list`、`room.policy.invalidate`、`room.delete` 及房间操作。`room.ensure` 仅用于配置/系统房间。
 
-`queue.enqueue` 只允许内部 RPC 调用。livehouse-api 只提交展示与排序需要的歌曲元数据；播放 URL、歌词、网页链接和空投票列表不进入点歌 RPC，worker 也不保存这些字段：
+livehouse-api 把外部 `Authorization` 的 Bearer 内容放入 `X-Alisten-Credential` 透传给 worker；gateway 会剥掉外部客户端自带的该 header 和所有 `X-User-*`。worker 从账号 token 或公开游客身份生成 `UserSnapshot`，不信任客户端提交的角色或 subject。
+
+`queue.enqueue` 只允许内部 RPC，提交展示与排序需要的歌曲元数据：
 
 ```json
 {
   "type": "queue.enqueue",
   "roomId": "room-id",
-  "password": "",
   "data": {
-    "song": {
-      "id": "123", "source": "qq", "name": "歌曲", "artist": "歌手", "album": "专辑",
-      "durationMs": 180000, "pictureUrl": ""
-    },
-    "user": { "name": "API", "emailHash": "" },
+    "song": { "id": "123", "source": "qq", "name": "歌曲", "artist": "歌手", "album": "专辑", "durationMs": 180000, "pictureUrl": "" },
+    "user": { "name": "API" },
     "likes": 0
   }
 }
 ```
 
-内部 JSON RPC 当前使用 HTTP keep-alive。若后续测量表明内部 RPC 成为瓶颈，可保持同一抽象操作模型，将传输替换为 gRPC + h2c 长连接和 Protobuf；公网 WebSocket 与 Redis 路由不需要改变，h2c 仅限可信内网。
+## RoomPolicy 与故障降级
 
-## HTTP 边界
+`GET /internal/rooms/{id}/policy` 返回：
 
-`/api/house/*` 与 `/api/music/*` 由 Go `livehouse-api` 提供。搜索和歌单接口返回 `{ items, totalSize }`，歌曲字段与协议 DTO 一致。`POST /api/music/recommend` 可带当前网易云歌曲 `id`，未提供时先通过 `playback.get` 选择当前歌曲，再按需使用 livehouse-api 房间级 recommender 的最近点歌种子。每个房间保留 16 条种子历史及 128 条推荐去重记录，不再调用 `queue.get`。点歌通过 HTTP 入队，广播仍由 worker 推送。
+```json
+{
+  "roomId": "01J...", "status": "active", "name": "深夜电台", "description": "",
+  "visibility": "private", "allowGuests": false, "maxMembers": 100, "ultimate": false,
+  "owner": "account:01J...", "admins": [],
+  "members": [{ "subject": "account:01J...", "role": "member" }],
+  "aclVersion": 7, "updatedAt": 1730000000000
+}
+```
 
-`POST /api/music/resolve` 接收 `{ source, id }`，使用 `UseCache: false` 获取最新播放 URL，并同时返回前端所需歌词；歌词不再通过点歌 RPC、Redis 或播放 WS 重复传输。前端在新播放锚点或音频 URL 失效时调用。相同 `(source,id)` 的并发请求由泛型 singleflight 合并，使用 `maphash` 生成 64 位 key；成功结果由 `RWMutex` TTL cache 保存 5 秒，到期后台删除，失败不缓存。响应可携带网易云提供的 `gain`（dB，含有效值 0），前端优先按 `10 ** (gain / 20)` 转换为音量系数；缺失时读取音频 ReplayGain 标签，再回退到默认系数 0.6。增益立即生效，并与用户音量相乘，最终音量上限为 1。worker 与前端均不依赖 loudness。
+私有房间返回所有 active 成员，公开房间只返回 owner/admin。worker 每 30 秒刷新本节点已加载房间；livehouse-api 变更后通过 `room.policy.invalidate` 立即重拉。拉取失败使用 last-known-good，超过 300 秒拒绝新进入，已有会话继续到会话到期。策略 404/status deleted 会关闭并清理运行时，不回退旧策略。
 
 ## 验证
 
@@ -122,4 +190,4 @@ go test ./...
 cd frontend && npm run type-check && npm run lint && npm run build
 ```
 
-v2 线上信封与 DTO 由 `livehouse-worker/src/protocol.rs`、`livehouse-worker/src/model.rs` 和 `frontend/src/types/livehouse-protocol.ts` 定义。旧 v1 协议、生成器与兼容映射已移除。
+线上信封与 DTO 由 `livehouse-worker/src/protocol.rs`、`livehouse-worker/src/model.rs` 和 `frontend/src/types/livehouse-protocol.ts` 定义。旧密码握手和 v1 协议已移除。

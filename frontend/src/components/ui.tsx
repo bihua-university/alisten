@@ -89,14 +89,14 @@ export function TextButton(props: {
           minHeight: compact() ? 44 : 36,
           minWidth: 0,
           flexShrink: 0,
-          backgroundColor: variant === 'primary' ? brand : variant === 'secondary' ? colors.surface : variant === 'destructive' ? colors.destructive : 'transparent',
+          backgroundColor: variant === 'primary' ? brand : variant === 'secondary' ? colors.surface : variant === 'destructive' ? colors.destructiveAction : 'transparent',
           borderWidth: variant === 'secondary' ? 1 : 0,
           borderColor: colors.border,
         },
         props.style,
       ]}
     >
-      <Text style={[font(), { color: variant === 'primary' ? '#122412' : variant === 'destructive' ? '#34151b' : colors.foreground, fontWeight: '500', textAlign: 'center' }]}>{props.title}</Text>
+      <Text style={[font(), { color: variant === 'primary' ? '#122412' : variant === 'destructive' ? '#fff5f5' : colors.foreground, fontWeight: '500', textAlign: 'center' }]}>{props.title}</Text>
     </Button>
   )
 }

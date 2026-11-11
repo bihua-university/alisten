@@ -15,9 +15,9 @@ export interface Song {
 
 export interface User {
   name: string
-  email?: string
-  emailHash?: string
   avatar: string
+  kind?: 'account' | 'guest' | 'system' | 'api-key'
+  memberId?: number
 }
 
 export interface ChatMessage {
@@ -31,8 +31,11 @@ export interface RoomInfo {
   name: string
   description: string
   population: number
-  needPwd: boolean
+  visibility: 'public' | 'private'
   ultimate: boolean
+  createTime?: number
+  role?: 'owner' | 'admin' | 'member' | 'guest'
+  canEnter?: boolean
 }
 
 export interface LyricLine {

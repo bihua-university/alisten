@@ -3,15 +3,14 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"hash/maphash"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/bihua-university/alisten/internal/auth"
+	"github.com/bihua-university/alisten/internal/httpx"
 	"github.com/bihua-university/alisten/internal/logx"
 	"github.com/bihua-university/alisten/internal/music"
 	pb "github.com/bihua-university/alisten/internal/proto/musichub"
@@ -29,6 +28,7 @@ type MusicBackend interface {
 type handler struct {
 	music        MusicBackend
 	livehouse    *livehouseRPC.Client
+	users        TokenAuthenticator
 	debug        bool
 	resolveGroup flightGroup[uint64, ResolvedSong]
 	resolveCache *ttlCache[uint64, ResolvedSong]
@@ -36,53 +36,59 @@ type handler struct {
 	recommenders *recommenderStore
 }
 
-func NewHandler(musicBackend MusicBackend, livehouse *livehouseRPC.Client, debug bool) http.Handler {
+func NewHandler(musicBackend MusicBackend, livehouse *livehouseRPC.Client, users TokenAuthenticator, debug bool, corsOrigins []string) http.Handler {
 	h := &handler{
-		music: musicBackend, livehouse: livehouse, debug: debug,
+		music:        musicBackend,
+		livehouse:    livehouse,
+		users:        users,
+		debug:        debug,
 		resolveCache: newTTLCache[uint64, ResolvedSong](5 * time.Second),
 		resolveSeed:  maphash.MakeSeed(),
 		recommenders: newRecommenderStore(),
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/house/add", h.addRoom)
-	mux.HandleFunc("/api/house/search", h.searchRooms)
-	mux.HandleFunc("POST /api/music/pick", h.pickMusic)
-	mux.HandleFunc("POST /api/music/search", h.searchMusic)
-	mux.HandleFunc("POST /api/music/searchsonglist", h.searchPlaylists)
-	mux.HandleFunc("POST /api/music/recommend", h.recommendMusic)
-	mux.HandleFunc("POST /api/music/resolve", h.resolveMusic)
-	return corsMiddleware(logMiddleware(mux))
+	router := httpx.NewRouter()
+	router.GET("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	router.POST("/api/music/pick", h.requireUser(h.pickMusic))
+	router.POST("/api/music/search", h.searchMusic)
+	router.POST("/api/music/searchsonglist", h.searchPlaylists)
+	router.POST("/api/music/recommend", h.requireUser(h.recommendMusic))
+	router.POST("/api/music/resolve", h.resolveMusic)
+	return httpx.CORS(httpx.CORSOptions{
+		AllowedOrigins:   corsOrigins,
+		AllowCredentials: true,
+		Methods:          "POST, GET, OPTIONS, PUT, DELETE",
+		Headers:          "token,content-type,accesstoken,authorization",
+		ExposeHeaders:    "Content-Length, Accept-Ranges, Content-Range",
+	})(logMiddleware(router))
 }
 
-func (h *handler) addRoom(w http.ResponseWriter, r *http.Request) {
-	var request CreateRoomRequest
-	if !decodeRequest(w, r, &request) {
-		return
-	}
-	var room RoomInfo
-	if !h.writeRPC(w, r, "room.create", RoomRequest{}, request, &room) {
-		return
-	}
-	writeJSON(w, http.StatusOK, CreateRoomResponse{HouseID: room.ID})
-}
+type claimsContextKey struct{}
 
-func (h *handler) searchRooms(w http.ResponseWriter, r *http.Request) {
-	var rooms []RoomInfo
-	if !h.writeRPC(w, r, "room.list", RoomRequest{}, struct{}{}, &rooms) {
-		return
-	}
-	keyword := strings.ToLower(r.URL.Query().Get("keyword"))
-	filtered := make([]RoomInfo, 0, len(rooms))
-	for _, room := range rooms {
-		if keyword == "" || strings.Contains(strings.ToLower(room.Name), keyword) || strings.Contains(strings.ToLower(room.Description), keyword) {
-			filtered = append(filtered, room)
+func (h *handler) requireUser(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if h.users == nil {
+			httpx.WriteJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "请先登录或重新登录"})
+			return
 		}
+		claims, err := h.users.Parse(auth.Bearer(r))
+		if err != nil {
+			httpx.WriteJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "请先登录或重新登录"})
+			return
+		}
+		next(w, r.WithContext(context.WithValue(r.Context(), claimsContextKey{}, claims)))
 	}
-	writeJSON(w, http.StatusOK, filtered)
+}
+
+func authenticatedClaims(r *http.Request) *Claims {
+	claims, _ := r.Context().Value(claimsContextKey{}).(*Claims)
+	return claims
 }
 
 func (h *handler) writeRPC(w http.ResponseWriter, r *http.Request, operation string, room RoomRequest, input any, target any) bool {
-	if err := h.livehouse.Call(r.Context(), operation, room.HouseID, room.Password, input, target); err != nil {
+	credential := auth.Bearer(r)
+	if err := h.livehouse.Call(r.Context(), operation, room.HouseID, credential, input, target); err != nil {
 		writeRPCError(w, err)
 		return false
 	}
@@ -92,10 +98,10 @@ func (h *handler) writeRPC(w http.ResponseWriter, r *http.Request, operation str
 func writeRPCError(w http.ResponseWriter, err error) {
 	var rpcErr *livehouseRPC.Error
 	if errors.As(err, &rpcErr) {
-		writeJSON(w, rpcErr.Status, ErrorResponse{Error: rpcErr.Message})
+		httpx.WriteJSON(w, rpcErr.Status, ErrorResponse{Error: rpcErr.Message})
 		return
 	}
-	writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "livehouse 请求失败"})
+	httpx.WriteJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "livehouse 请求失败"})
 }
 
 func (h *handler) pickMusic(w http.ResponseWriter, r *http.Request) {
@@ -105,36 +111,30 @@ func (h *handler) pickMusic(w http.ResponseWriter, r *http.Request) {
 	}
 	source := music.ParseSource(request.Source)
 	if source == music.Unknown || source.String() != request.Source {
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "不支持的音乐来源"})
+		httpx.WriteJSON(w, http.StatusBadRequest, ErrorResponse{Error: "不支持的音乐来源"})
 		return
 	}
 	id := strings.TrimSpace(request.ID)
 	if id == "" {
 		if strings.TrimSpace(request.Name) == "" {
-			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "歌曲 ID 和名称至少填写一项"})
+			httpx.WriteJSON(w, http.StatusBadRequest, ErrorResponse{Error: "歌曲 ID 和名称至少填写一项"})
 			return
 		}
 		result, err := h.performMusicSearch(r.Context(), SearchRequest{Source: request.Source, Keyword: request.Name, Page: 1, PageSize: 10})
 		if err != nil || len(result.Data) == 0 || result.Data[0] == nil || result.Data[0].Id == "" {
-			writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "点歌失败，无法搜索到音乐"})
+			httpx.WriteJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "点歌失败，无法搜索到音乐"})
 			return
 		}
 		id = result.Data[0].Id
 	}
 	song, err := h.music.Load(r.Context(), &pb.SongRequest{Source: request.Source, Id: id, UseCache: true})
 	if err != nil || song == nil || song.Url == "" {
-		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "点歌失败，无法获取音乐信息"})
+		httpx.WriteJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "点歌失败，无法获取音乐信息"})
 		return
 	}
-	user := ProtocolUser{Name: "HTTP API"}
-	if request.User != nil {
-		user.Name = strings.TrimSpace(request.User.Name)
-		if user.Name == "" {
-			user.Name = "HTTP API"
-		}
-		if request.User.Email != "" {
-			user.EmailHash = auth.EmailToMD5(request.User.Email)
-		}
+	displayName := strings.TrimSpace(authenticatedClaims(r).Name)
+	if displayName == "" {
+		displayName = "账号用户"
 	}
 	track := Track{
 		Song: ProtocolSong{
@@ -145,9 +145,9 @@ func (h *handler) pickMusic(w http.ResponseWriter, r *http.Request) {
 			DurationMS: max(song.Duration, 0),
 			PictureURL: song.PictureUrl,
 		},
-		User: user, Likes: 0,
+		User: ProtocolUser{Name: displayName, Kind: "account"}, Likes: 0,
 	}
-	room := RoomRequest{HouseID: request.HouseID, Password: request.Password}
+	room := RoomRequest{HouseID: request.HouseID}
 	var result PickResult
 	if !h.writeRPC(w, r, "queue.enqueue", room, track, &result) {
 		return
@@ -155,7 +155,7 @@ func (h *handler) pickMusic(w http.ResponseWriter, r *http.Request) {
 	if request.Source == "netease" {
 		h.recommenders.room(request.HouseID).recordNeteasePick(id)
 	}
-	writeJSON(w, http.StatusOK, result)
+	httpx.WriteJSON(w, http.StatusOK, result)
 }
 
 func (h *handler) performMusicSearch(ctx context.Context, request SearchRequest) (pb.MusicResult, error) {
@@ -189,7 +189,7 @@ func (h *handler) searchMusic(w http.ResponseWriter, r *http.Request) {
 			items = append(items, protocolSongFromMusic(song))
 		}
 	}
-	writeJSON(w, http.StatusOK, ItemsResponse[ProtocolSong]{Items: items, TotalSize: result.Total})
+	httpx.WriteJSON(w, http.StatusOK, ItemsResponse[ProtocolSong]{Items: items, TotalSize: result.Total})
 }
 
 func protocolSongFromMusic(song *pb.Music) ProtocolSong {
@@ -235,7 +235,7 @@ func (h *handler) searchPlaylists(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
-	writeJSON(w, http.StatusOK, ItemsResponse[Playlist]{Items: items, TotalSize: result.Total})
+	httpx.WriteJSON(w, http.StatusOK, ItemsResponse[Playlist]{Items: items, TotalSize: result.Total})
 }
 
 func (h *handler) recommendMusic(w http.ResponseWriter, r *http.Request) {
@@ -250,7 +250,7 @@ func (h *handler) recommendMusic(w http.ResponseWriter, r *http.Request) {
 	explicitID := request.ID != ""
 	id := request.ID
 	if id == "" {
-		room := RoomRequest{HouseID: request.HouseID, Password: request.Password}
+		room := RoomRequest{HouseID: request.HouseID}
 		var playback struct {
 			Song *ProtocolSong `json:"song"`
 		}
@@ -291,7 +291,7 @@ func (h *handler) recommendMusic(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	writeJSON(w, http.StatusOK, ItemsResponse[ProtocolSong]{Items: items, TotalSize: int64(len(items))})
+	httpx.WriteJSON(w, http.StatusOK, ItemsResponse[ProtocolSong]{Items: items, TotalSize: int64(len(items))})
 }
 
 func (h *handler) resolveKey(source, id string) uint64 {
@@ -310,12 +310,12 @@ func (h *handler) resolveMusic(w http.ResponseWriter, r *http.Request) {
 	}
 	source := music.ParseSource(request.Source)
 	if source == music.Unknown || source.String() != request.Source || strings.TrimSpace(request.ID) == "" {
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "歌曲来源或 ID 无效"})
+		httpx.WriteJSON(w, http.StatusBadRequest, ErrorResponse{Error: "歌曲来源或 ID 无效"})
 		return
 	}
 	key := h.resolveKey(request.Source, request.ID)
 	if cached, ok := h.resolveCache.get(key); ok {
-		writeJSON(w, http.StatusOK, cached)
+		httpx.WriteJSON(w, http.StatusOK, cached)
 		return
 	}
 	result, err := h.resolveGroup.do(r.Context(), key, func(ctx context.Context) (ResolvedSong, error) {
@@ -353,7 +353,7 @@ func (h *handler) resolveMusic(w http.ResponseWriter, r *http.Request) {
 		h.writeProviderError(w, errors.New("歌曲解析键冲突"))
 		return
 	}
-	writeJSON(w, http.StatusOK, result)
+	httpx.WriteJSON(w, http.StatusOK, result)
 }
 
 func sourceName(source int32) string {
@@ -369,11 +369,9 @@ func sourceName(source int32) string {
 	}
 }
 
-func decodeRequest(w http.ResponseWriter, r *http.Request, target any) bool {
-	defer r.Body.Close()
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 1024*1024))
-	if err := decoder.Decode(target); err != nil {
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "请求数据格式错误"})
+func decodeRequest[T any](w http.ResponseWriter, r *http.Request, target *T) bool {
+	if err := httpx.Decode(r, target); err != nil {
+		httpx.WriteJSON(w, http.StatusBadRequest, ErrorResponse{Error: "请求数据格式错误"})
 		return false
 	}
 	return true
@@ -384,27 +382,7 @@ func (h *handler) writeProviderError(w http.ResponseWriter, err error) {
 	if h.debug && err != nil {
 		message = err.Error()
 	}
-	writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: message})
-}
-
-func writeJSON(w http.ResponseWriter, status int, data interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(data)
-}
-
-func corsMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS, PUT, DELETE")
-		w.Header().Set("Access-Control-Allow-Headers", "token,content-type,accesstoken,authorization")
-		w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Accept-Ranges, Content-Range")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+	httpx.WriteJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: message})
 }
 
 func logMiddleware(next http.Handler) http.Handler {

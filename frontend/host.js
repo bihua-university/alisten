@@ -1,4 +1,16 @@
 export async function createHost(player) {
+  if (!document.querySelector('#alisten-autofill-style')) {
+    const style = document.createElement('style')
+    style.id = 'alisten-autofill-style'
+    style.textContent = `
+      input.nsh-field:is(:autofill, :-webkit-autofill) {
+        -webkit-text-fill-color: #f4f4f5;
+        box-shadow: inset 0 0 0 100vmax #29292d;
+        caret-color: #f4f4f5;
+      }
+    `
+    document.head.append(style)
+  }
   const playAudio = async ({ source }) => {
     const expected = new URL(source, location.href).href
     const audio = document.querySelector('[data-testid="alisten-audio"] video')
@@ -21,6 +33,7 @@ export async function createHost(player) {
     }],
     ['app.reload', () => location.reload()],
     ['app.navigate', ({ url }) => location.replace(String(url))],
+    ['app.history', ({ url }) => history.replaceState(null, '', String(url))],
     ['app.open', ({ url }) => {
       window.open(String(url), '_blank', 'noopener,noreferrer')
     }],
