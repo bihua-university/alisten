@@ -1,7 +1,8 @@
 import type { RoomCodeDetails } from '@/utils/api'
-import { effect, signal, Text, View } from 'nsh'
+import { createSignal, createTrackedEffect, Show } from 'solid-js'
 import { useStore } from '@/hooks/use-store'
 import { roomStore } from '@/stores/room-store'
+import { css } from '@/styles'
 import { destructive, font, foreground, muted } from '@/theme'
 import { getRoomCode } from '@/utils/api'
 import { RoomCodeCard } from './room-code'
@@ -9,9 +10,9 @@ import { TextButton } from './ui'
 
 export function RoomCodeSettings(props: { narrow?: boolean }) {
   const room = useStore(roomStore, state => state)
-  const daily = signal<RoomCodeDetails | null>(null)
-  const loading = signal(false)
-  const error = signal('')
+  const [daily, setDaily] = createSignal<RoomCodeDetails | null>(null)
+  const [loading, setLoading] = createSignal(false)
+  const [error, setError] = createSignal('')
   let requestActive = false
   const visible = () => room().visibility === 'private' && (room().role === 'owner' || room().role === 'admin')
 
@@ -19,42 +20,48 @@ export function RoomCodeSettings(props: { narrow?: boolean }) {
     if (!visible() || requestActive)
       return
     requestActive = true
-    loading.set(true)
+    setLoading(true)
     try {
-      daily.set(await getRoomCode(room().id))
-      error.set('')
-    } catch (reason) {
-      error.set(reason instanceof Error ? reason.message : '无法获取房间码')
-    } finally {
+      setDaily(await getRoomCode(room().id))
+      setError('')
+    }
+    catch (reason) {
+      setError(reason instanceof Error ? reason.message : '无法获取房间码')
+    }
+    finally {
       requestActive = false
-      loading.set(false)
+      setLoading(false)
     }
   }
 
-  effect(() => {
-    daily.set(null)
-    if (visible())
+  createTrackedEffect(() => {
+    const show = visible()
+    const id = room().id
+    setDaily(null)
+    if (show && id)
       void load()
   })
 
   return (
-    <If when={visible()}>
-      <View style={{ gap: 16, width: '100%', maxWidth: 1040, marginHorizontal: 'auto' }}>
-        <View style={{ gap: 4 }}>
-          <Text style={[font(4), { color: foreground, fontWeight: '600' }]}>每日房间码</Text>
-          <Text style={[font(-1), { color: muted }]}>根据房间密钥和日期生成，每天自动更换。好友可在大厅输入房间码，或通过邀请链接加入。</Text>
-        </View>
-        <If when={daily()}>
-          <RoomCodeCard invite={daily()!} roomName={room().name} narrow={props.narrow} variant="settings" />
-        </If>
-        <If when={loading() && !daily()}>
-          <Text style={[font(-1), { color: muted }]}>正在获取今天的房间码…</Text>
-        </If>
-        <If when={error()}>
-          <Text style={[font(-1), { color: destructive }]}>{error()}</Text>
-          <TextButton title="重新获取" variant="secondary" onPress={() => void load()} />
-        </If>
-      </View>
-    </If>
+    <Show when={visible()}>
+      <div style={css({ display: 'flex', flexDirection: 'column', gap: 16, width: '100%', maxWidth: 1040, marginHorizontal: 'auto' })}>
+        <div style={css({ display: 'flex', flexDirection: 'column', gap: 4 })}>
+          <div style={css(font(4), { color: foreground, fontWeight: '600' })}>每日房间码</div>
+          <div style={css(font(-1), { color: muted })}>根据房间密钥和日期生成，每天自动更换。好友可在大厅输入房间码，或通过邀请链接加入。</div>
+        </div>
+        <Show when={daily()}>
+          {invite => <RoomCodeCard invite={invite()} roomName={room().name} narrow={props.narrow} variant="settings" />}
+        </Show>
+        <Show when={loading() && !daily()}>
+          <span style={css(font(-1), { color: muted })}>正在获取今天的房间码…</span>
+        </Show>
+        <Show when={error()}>
+          <div style={css({ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 12, flexWrap: 'wrap' })}>
+            <span style={css(font(-1), { color: destructive })}>{error()}</span>
+            <TextButton title="重新获取" variant="secondary" onPress={() => void load()} />
+          </div>
+        </Show>
+      </div>
+    </Show>
   )
 }

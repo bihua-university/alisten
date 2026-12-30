@@ -1,6 +1,5 @@
-import { platform, reduceMotion } from 'nsh'
 import { localStorage } from '@/utils/storage'
-import { performanceRevision } from '@/utils/ui-settings'
+import { reduceMotion, setPerformanceRevision } from '@/utils/ui-settings'
 import { Store } from './store-base'
 
 export type PerformanceLevel = 'high' | 'medium' | 'low' | 'off'
@@ -32,7 +31,8 @@ class PerformanceStore extends Store<PerformanceState> {
         this.setState({ reducedMotion: JSON.parse(motionSaved) })
       else
         this.setState({ reducedMotion: reduceMotion() })
-    } catch (error) {
+    }
+    catch (error) {
       console.warn('读取性能设置失败:', error)
     }
   }
@@ -46,19 +46,20 @@ class PerformanceStore extends Store<PerformanceState> {
       localStorage.setItem('alisten-performance-level', this.state.level)
       localStorage.setItem('alisten-reduced-motion', JSON.stringify(this.state.reducedMotion))
       localStorage.setItem('alisten-reduced-motion-source', motionSource)
-    } catch (error) {
+    }
+    catch (error) {
       console.warn('保存性能设置失败:', error)
     }
   }
 
   applySettings() {
-    performanceRevision.update(value => value + 1)
+    setPerformanceRevision(value => value + 1)
   }
 
   autoDetect() {
     this.setState({
       reducedMotion: reduceMotion(),
-      level: platform.desktop || platform.os === 'android' ? 'medium' : 'low',
+      level: window.innerWidth > 767 ? 'medium' : 'low',
     })
     this.applySettings()
     this.saveSettings('system')

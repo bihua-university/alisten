@@ -48,7 +48,8 @@ try {
     volumeStorage = Number.isNaN(value) ? 75 : Math.max(0, Math.min(100, value))
   }
   muteStorage = localStorage.getItem('MUTE') === 'true'
-} catch (error) {
+}
+catch (error) {
   console.warn('无法读取本地存储的音量设置:', error)
 }
 
@@ -195,7 +196,8 @@ class PlayerStore extends Store<PlayerState> {
       const lyric = resolved.lyric || ''
       this.resolvedPlayback = { key, url: resolved.url, lyric, gain: resolved.gain }
       this.applyResolvedPlayback(data, resolved.url, lyric, resolved.gain)
-    } catch (error) {
+    }
+    catch (error) {
       if (resolution === this.playbackResolution)
         notificationStore.error(error instanceof Error ? error.message : '获取播放地址失败')
     }
@@ -293,9 +295,11 @@ class PlayerStore extends Store<PlayerState> {
         if (!this.queueNeedsSync)
           return
       }
-    } catch (error) {
+    }
+    catch (error) {
       console.warn('队列增量校验后同步失败:', error instanceof Error ? error.message : error)
-    } finally {
+    }
+    finally {
       if (generation === this.queueGeneration) {
         this.queueSyncing = false
         this.pendingQueueChanges = []
@@ -398,7 +402,8 @@ class PlayerStore extends Store<PlayerState> {
             this.onAudioError({ message: result.message || '无法启动音频播放' })
           return { audioPlaySuccess: undefined }
         }
-      } catch (error) {
+      }
+      catch (error) {
         if (isCurrent())
           this.onAudioError({ message: error instanceof Error ? error.message : String(error) })
         return { audioPlaySuccess: undefined }
@@ -415,7 +420,8 @@ class PlayerStore extends Store<PlayerState> {
       audioPlayer?.seek(next)
       currentTimeValue = next
       this.setState({ positionRevision: this.state.positionRevision + 1 })
-    } catch (error) {
+    }
+    catch (error) {
       console.warn('设置播放时间失败:', error)
     }
   }
@@ -538,7 +544,8 @@ class PlayerStore extends Store<PlayerState> {
     try {
       const response = await pickMusicAPI({ source, id: result.id, name: result.title })
       notificationStore.success(`已发送点歌请求: ${response.name}`)
-    } catch (error) {
+    }
+    catch (error) {
       notificationStore.error(error instanceof Error ? error.message : '点歌失败')
     }
   }
@@ -550,7 +557,8 @@ class PlayerStore extends Store<PlayerState> {
         notificationStore.success('已切歌', { duration: 2000 })
       else
         notificationStore.info(`切歌投票 ${response.currentVotes}/${response.requiredVotes}`, { duration: 2000 })
-    } catch (error) {
+    }
+    catch (error) {
       notificationStore.error(error instanceof Error ? error.message : '切歌失败')
     }
   }
@@ -559,7 +567,8 @@ class PlayerStore extends Store<PlayerState> {
     try {
       const data = await websocketStore.request('playback.get', {})
       await this.applyPlayback(data)
-    } catch (error) {
+    }
+    catch (error) {
       console.warn('同步播放状态失败:', error instanceof Error ? error.message : error)
     }
   }
@@ -567,7 +576,8 @@ class PlayerStore extends Store<PlayerState> {
   async refreshQueue() {
     try {
       this.applyQueue(await websocketStore.request('queue.get', {}))
-    } catch (error) {
+    }
+    catch (error) {
       console.warn('获取队列失败:', error instanceof Error ? error.message : error)
     }
   }
@@ -625,7 +635,8 @@ class PlayerStore extends Store<PlayerState> {
           webUrl: item.webUrl || undefined,
         }))
       this.setState({ recommendations: results })
-    } catch (error) {
+    }
+    catch (error) {
       notificationStore.error(error instanceof Error ? error.message : '获取推荐失败')
     }
   }

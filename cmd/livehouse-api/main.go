@@ -115,7 +115,7 @@ func main() {
 		PublicBaseURL: settings.API.PublicBaseURL,
 		CORSOrigins:   settings.CORSOrigins,
 	})
-	musicHandler := service.NewHandler(musicClient, livehouse, authenticator, settings.API.Debug, settings.CORSOrigins)
+	musicHandler := service.NewHandler(musicClient, livehouse, authenticator, store, settings.API.Debug, settings.CORSOrigins)
 	handler := http.NewServeMux()
 	handler.Handle("/api/house/", houseHandler)
 	handler.Handle("/internal/rooms/", houseHandler)

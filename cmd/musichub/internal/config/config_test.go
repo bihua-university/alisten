@@ -76,11 +76,11 @@ func TestMusicConfig(t *testing.T) {
 
 func TestSetCookiePublishesNacosConfig(t *testing.T) {
 	f := newFakeNacos(t, `{"token":"token","music":{"cookie":"old","netease":"http://x"}}`)
-	if err := SetCookie(context.Background(), "new-cookie"); err != nil {
+	if err := SetCookie(context.Background(), "P_INFO=junk; MUSIC_U=new; NMTID=nid; __csrf=csrf-token"); err != nil {
 		t.Fatal(err)
 	}
-	if got := MusicConfig.Get().Music.Cookie; got != "new-cookie" {
-		t.Errorf("memory not updated: %q", got)
+	if got := MusicConfig.Get().Music.Cookie; got != "MUSIC_U=new; __csrf=csrf-token; NMTID=nid" {
+		t.Errorf("memory not updated or not cleaned: %q", got)
 	}
 
 	f.mu.Lock()
@@ -91,7 +91,7 @@ func TestSetCookiePublishesNacosConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	music := document["music"].(map[string]any)
-	if music["cookie"] != "new-cookie" || music["netease"] != "http://x" {
+	if music["cookie"] != "MUSIC_U=new; __csrf=csrf-token; NMTID=nid" || music["netease"] != "http://x" {
 		t.Errorf("publish failed: %s", published)
 	}
 	if document["token"] != "token" {
@@ -102,10 +102,10 @@ func TestSetCookiePublishesNacosConfig(t *testing.T) {
 func TestSetCookiePublishFailureKeepsRuntimeValue(t *testing.T) {
 	f := newFakeNacos(t, `{"music":{"cookie":"old"}}`)
 	f.publishReply = "false"
-	if err := SetCookie(context.Background(), "new"); err == nil {
+	if err := SetCookie(context.Background(), "MUSIC_U=new"); err == nil {
 		t.Fatal("publish failure not returned")
 	}
-	if got := MusicConfig.Get().Music.Cookie; got != "new" {
+	if got := MusicConfig.Get().Music.Cookie; got != "MUSIC_U=new" {
 		t.Fatalf("runtime Cookie = %q", got)
 	}
 }

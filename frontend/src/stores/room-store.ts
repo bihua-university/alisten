@@ -8,6 +8,8 @@ const initialState: RoomInfo = {
   population: 0,
   visibility: 'public',
   ultimate: false,
+  hasPassword: false,
+  password: '',
 }
 
 class RoomStore extends Store<RoomInfo> {

@@ -65,6 +65,36 @@ impl Principal {
             _issued_at: 0,
         })
     }
+
+    pub fn guest_with_id(
+        guest_id: Option<String>,
+        name: Option<String>,
+    ) -> Result<Self, LivehouseError> {
+        let Some(guest_id) = guest_id.filter(|id| {
+            (8..=64).contains(&id.len())
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        }) else {
+            return Self::guest(name);
+        };
+        let name = name.unwrap_or_default().trim().to_owned();
+        if name.chars().count() > 80 {
+            return Err(LivehouseError::invalid("游客昵称最长 80 个字符"));
+        }
+        let suffix = &guest_id[guest_id.len() - 8..];
+        Ok(Self {
+            subject: format!("guest:{guest_id}"),
+            name: if name.is_empty() {
+                format!("游客({suffix})")
+            } else {
+                name
+            },
+            avatar: String::new(),
+            kind: "guest".to_owned(),
+            _issued_at: 0,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,10 +189,6 @@ impl Authenticator {
             cache: RwLock::new(None),
         }
     }
-    pub fn mode(&self) -> AuthMode {
-        self.mode
-    }
-
     async fn fetch(&self) -> Result<Jwks, LivehouseError> {
         let response = self
             .http
@@ -362,6 +388,42 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     use super::*;
+
+    #[test]
+    fn guest_with_valid_id_gets_stable_subject_and_default_name() {
+        let principal = Principal::guest_with_id(Some("abcd1234efgh".into()), None).unwrap();
+        assert_eq!(principal.subject, "guest:abcd1234efgh");
+        assert_eq!(principal.name, "游客(1234efgh)");
+        assert_eq!(principal.kind, "guest");
+        assert!(principal.avatar.is_empty());
+
+        let named =
+            Principal::guest_with_id(Some("abcd-1234_efgh".into()), Some("  昵称  ".into()))
+                .unwrap();
+        assert_eq!(named.subject, "guest:abcd-1234_efgh");
+        assert_eq!(named.name, "昵称");
+    }
+
+    #[test]
+    fn guest_with_invalid_id_falls_back_to_random_guest() {
+        for id in [
+            "",
+            "short",
+            "has space",
+            "has!char",
+            "中文中文中文中文中文中文中文中文",
+        ] {
+            let principal = Principal::guest_with_id(Some(id.to_owned()), None).unwrap();
+            assert_ne!(principal.subject, format!("guest:{id}"));
+            assert!(principal.subject.starts_with("guest:"));
+        }
+        let too_long = "a".repeat(65);
+        let principal = Principal::guest_with_id(Some(too_long), None).unwrap();
+        assert_ne!(principal.subject.len(), 70);
+        assert!(
+            Principal::guest_with_id(Some("validguest1".into()), Some("x".repeat(81))).is_err()
+        );
+    }
 
     #[tokio::test]
     async fn verifies_eddsa_jwt_against_jwks() {

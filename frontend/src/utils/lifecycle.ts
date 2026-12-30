@@ -1,17 +1,21 @@
-import { host, lifecycle as nativeLifecycle, platform, signal } from 'nsh'
+import { createSignal } from 'solid-js'
 
-const state = signal<'active' | 'inactive' | 'background'>('active')
+type LifecycleState = 'active' | 'inactive' | 'background'
 
-export function lifecycle() {
-  return platform.os === 'web' ? state() : nativeLifecycle()
+const [state, setState] = createSignal<LifecycleState>(document.hidden ? 'background' : 'active')
+
+function syncState() {
+  setState(document.hidden ? 'background' : document.hasFocus() ? 'active' : 'inactive')
+}
+
+document.addEventListener('visibilitychange', syncState)
+window.addEventListener('focus', syncState)
+window.addEventListener('blur', syncState)
+
+export function lifecycle(): LifecycleState {
+  return state()
 }
 
 export async function hydrateLifecycle() {
-  if (platform.os !== 'web' || !host.available())
-    return
-  const current = await host.call('app.lifecycle') as { state: 'active' | 'inactive' | 'background' }
-  state.set(current.state)
-  host.on('app.lifecycle', ({ state: next }: { state: 'active' | 'inactive' | 'background' }) => {
-    state.set(next)
-  })
+  syncState()
 }

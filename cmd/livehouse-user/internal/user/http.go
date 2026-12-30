@@ -55,7 +55,7 @@ func NewHandler(store *Store, auth *Auth, options Options) http.Handler {
 	return httpx.CORS(httpx.CORSOptions{
 		AllowedOrigins:   options.CORSOrigins,
 		AllowCredentials: true,
-		Headers:          "Authorization, Content-Type, " + refreshHeader,
+		Headers:          "Authorization, Content-Type, X-Guest-Id, " + refreshHeader,
 		ExposeHeaders:    refreshHeader,
 	})(httpx.RecoverPanic(router))
 }

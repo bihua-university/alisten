@@ -51,10 +51,13 @@ type Track struct {
 }
 
 type PickRequest struct {
-	HouseID string `json:"houseId"`
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Source  string `json:"source"`
+	HouseID  string `json:"houseId"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Source   string `json:"source"`
+	Password string `json:"password"`
+	UserName string `json:"userName"`
+	GuestID  string `json:"guestId"`
 }
 
 type PickResult struct {
@@ -85,8 +88,9 @@ type Playlist struct {
 }
 
 type RecommendRequest struct {
-	ID      string `json:"id"`
-	HouseID string `json:"houseId"`
+	ID       string `json:"id"`
+	HouseID  string `json:"houseId"`
+	Password string `json:"password"`
 }
 
 type ResolveRequest struct {

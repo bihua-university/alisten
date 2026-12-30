@@ -1,77 +1,82 @@
-# 同频（Alisten）
+# 同频（Alisten）Web 前端
 
-基于 Native Shell（NSH）和 TypeScript 的多人同步听歌应用，共享 Web 与 Android 界面和业务逻辑。应用入口和构建配置直接位于本目录，业务代码位于 `src/`。
+基于 **SolidJS 2** 和 **TypeScript** 的多人同步听歌 Web 应用。多人可在同一房间同步播放、点歌、看歌词、投票切歌与聊天。
 
-本目录是 alisten monorepo 的前端部分。下文命令均在 `frontend/` 内执行；后端服务说明见仓库根目录的 README。
+本目录是 alisten monorepo 的前端部分，所有命令均在 `frontend/` 内执行。
 
 ## 功能
 
-- 公开房间搜索与加入、登录创建房间、私有房间码加入
+- 房间搜索与加入（登录可选，支持房间密码、房间码或链接）、游客/账号创建房间
 - 网易云 / QQ 歌曲和歌单搜索、个性化推荐、点歌
 - 同步播放、歌词、队列点赞 / 删除与切歌投票
 - 聊天、在线成员、播放 / 搜索历史和导出
 - 个人资料、Gravatar、外观、音量与性能设置
-- 浏览器媒体会话和自动播放被拦截后的手动恢复入口
-- Android 后台播放、音频焦点恢复、媒体通知和前台播放常亮
+- 浏览器媒体会话（MediaSession）和自动播放被拦截后的手动恢复入口
 
 ## 开发和构建
 
-使用 Node.js 22。开发服务需安装 [NSH CLI](https://nsh.dev/docs/installation/)，Web 生产构建会自动准备固定版本 NSH 工具链。
+要求 Node.js >= 22.12（建议 22.x，见 `.node-version`）。应用由 **Vite + `@solidjs/vite-plugin`** 直接构建。
 
 ```bash
 npm ci
-npm run dev
-npm run type-check
-npm run lint:fix
-npm run lint
-npm run build
-npm run preview
+npm run dev          # 开发服务器：http://127.0.0.1:8790
+npm run type-check   # tsc --noEmit
+npm run lint         # eslint
+npm run lint:fix     # 自动修复格式
+npm run build        # 生产构建到 dist/
+npm run preview      # 预览 dist/：http://127.0.0.1:8790
 ```
 
-`npm run dev` 在默认端口 8790 提供 NSH 热更新，`npm run build` 将生产站点写入 `dist/`，`npm run preview` 预览该目录。Vite 仅用于读取 `.env` 和预览静态文件；应用始终由 NSH 编译，不使用 React 或 React DOM。
+## 技术栈与结构
 
-Android 统一使用 `npm run build:android`，仅输出 ARM64 压缩 Release。宿主依赖、签名和后台播放说明见 [android/README.md](android/README.md)。
+- **框架**：`solid-js@2.0.6` + `@solidjs/web@2.0.6`（DOM 渲染、`Show`/`For`/`Switch`/`Match`/`Errored`/`Portal`/`render`）
+- **构建**：`vite` + `@solidjs/vite-plugin`，路径别名 `@/` 指向 `src/`
+- **入口**：根目录 `index.html` -> `src/main.tsx`（初始化配置、存储、外观和账号后挂载 `App`）
+- **样式**：`src/styles.css` 全局基础样式与工具类，内联样式统一通过 `src/styles.ts` 的 `css(...)` 生成 CSS 字符串；颜色、字号和动效参数在 `src/theme.ts`
+- **图标**：`src/assets/icons/*.svg` 以 `?raw` 内联，由 `components/icon.tsx` 的 `Icon` 组件统一渲染（颜色通过 `currentColor` 控制）
+- **状态管理**：模块级 `EventTarget` Store（`src/stores/`），组件通过 `src/hooks/use-store.ts` 的 `useStore` 桥接为 Solid Accessor
+- **播放器**：`components/audio-engine.tsx` 使用原生 `<audio>` 输出，播放位置由服务器 `startedAtMs` 和校时偏移推导
 
-## 结构与运行机制
+### 目录
 
-- `App.tsx`：加载跨端存储和 Web 配置，再初始化外观并挂载应用。
-- `nsh.json`、`host.js`、`icon.png`：应用配置、Web 能力桥接和图标。
-- `src/app.tsx`：导航、移动端 tab、房间切换与桌面右侧栏。
-- `src/components/`：播放器、歌词、聊天、搜索、历史、房间和设置。
-- `src/stores/`：模块级 EventTarget Store、播放时钟与 livehouse v2 同步协议。
-- `src/hooks/use-store.ts`：将 Store 选择性订阅桥接为 NSH signal。
-- `src/theme.ts`、`src/utils/ui-settings.ts`：语义颜色、字号与动效偏好。
-- `scripts/`：Web 发布产物整理及固定版本工具链准备。
-- `android/`：Alisten 的 Kotlin 宿主、媒体会话与前台播放服务。
-- `.nsh/`：自动生成的声明、缓存及原生构建产物，不提交 Git。
+```
+frontend/
+├── index.html
+├── vite.config.ts
+├── src/
+│   ├── main.tsx               # Web 启动入口
+│   ├── app.tsx                # 主界面、导航、房间切换与桌面右侧栏
+│   ├── theme.ts               # 语义颜色、字号、动效与响应式参数
+│   ├── styles.ts / styles.css # css() 样式合并工具与全局 CSS
+│   ├── hooks/use-store.ts     # EventTarget Store -> Solid Accessor
+│   ├── stores/                # 播放同步、队列、聊天、livehouse v2 WebSocket 等 Store
+│   ├── components/            # 播放器、歌词、搜索、队列、聊天、历史、房间与设置
+│   ├── types/                 # UI 类型与 livehouse-protocol.ts v2 协议类型
+│   └── utils/                 # API、配置、localStorage、生命周期与浏览器能力封装
+├── public/                    # manifest、图标、Cloudflare _headers、旧缓存注销 sw.js
+└── .env.development / .env.production
+```
 
-组件只初始化一次，动态数据通过 signals / effects 更新。播放进度不重建页面，歌词只更新当前行；视觉更新在后台暂停。封面各自加载，搜索内容可渐进显示。性能设置提供高质量、平衡、省电和极简四级降级。
-
-WebSocket 使用无限指数退避重连、心跳校时和回前台探活。播放位置由服务器开始时间推导；加入、重连和恢复播放时重新定位，相同歌曲快照复用已加载音频。浏览器以实际 `play()` 结果确认播放；被拦截时显示恢复提示，关闭提示后底部仍保留播放按钮。
+WebSocket 使用无限指数退避重连、心跳校时和回前台探活。播放位置由服务器开始时间推导；相同歌曲快照复用已加载音频。浏览器以实际 `audio.play()` 结果确认播放；被拦截时显示恢复提示，底部保留手动播放按钮。
 
 ## Cloudflare Pages
 
-可继续使用原来的 Pages 项目和域名，构建配置保持：
+可直接部署为静态站点：
 
 | 配置 | 值 |
 | --- | --- |
 | 根目录 | `frontend` |
-| 构建命令 | `npm run build` |
+| 构建命令 | `npm run build`（即 `vite build`） |
 | 输出目录 | `dist` |
-| Node.js | `22`（`.node-version`） |
+| Node.js | `22`（>= 22.12） |
 
-如果原构建命令是 `npx vite build`，需改为 `npm run build`。框架预设可使用 None，构建和输出设置以本表为准。
+`vite build` 自动读取 `.env.production`、`.env.local` 等文件中的 `VITE_WS_URL`、`VITE_API_URL`、`VITE_APP_NAME`（控制台同名环境变量优先），编译进 JS bundle。这些变量公开可见，不应存放密钥。`vite dev` 同样读取 `.env.development` 等文件。
 
-Web 生产构建继续读取 `VITE_WS_URL`、`VITE_API_URL`、`VITE_APP_NAME`，控制台环境变量优先于 `.env.production.local`、`.env.production`、`.env.local` 和 `.env`。这些变量公开写入网页，不应存放密钥。其他环境可使用 `npm run build -- --mode staging`。Android 和直接 `nsh run` 的默认配置在 `src/utils/config.ts`。
+`public/` 下的 `_headers`、`sw.js`、`manifest.webmanifest`、`icon.png` 会原样复制到 `dist/`：
 
-构建脚本校验官方 NSH 0.4.0 工具链的 SHA-256，只提取 CLI 和 Web runtime。Linux 镜像如不满足 glibc 要求，会在缓存中提取私有 loader，无需更换系统库或使用 sudo。首次下载需要访问 GitHub Releases 和 Ubuntu archive。已有 `.nsh/toolchains/` 会被复用，也可用 `NSH_BIN` 指定同版本 CLI 的绝对路径。
-
-`dist/` 包含 HTML、JS、WASM、图标、manifest 和 Cloudflare `_headers`，上传整个目录即可。NSH 的压缩副本不上传，由 Pages 压缩响应；入口与 manifest 重新验证，WASM 使用正确的 MIME 类型。
-
-不实现 PWA 离线缓存和更新提示。保留的 `cloudflare/sw.js` 只用于注销线上旧 worker、清理对应 scope 的旧 precache，并刷新页面一次，避免旧版本缓存拦住新站点；它不清除设置和历史记录。
+- `assets/` 下带内容哈希的 JS/CSS 在 `_headers` 中缓存一年，`index.html` 和 `manifest.webmanifest` 为 `no-cache`。
+- `sw.js` 只用于注销线上遗留的旧 Service Worker、清理旧 precache 并刷新页面一次，不做离线缓存。
 
 ## 验证与协作
 
-运行类型检查、Lint 和目标平台构建；界面通过实际浏览器人工检查，不新增 UI 单元测试或布局断言。实际音乐提供方的可用性需在服务端房间中联调。
-
-界面规范见 [DESIGN.md](DESIGN.md)，工程约定见 [AGENTS.md](AGENTS.md)，线上协议见 [protocol.md](../docs/protocol.md)。
+提交前运行 `npm run type-check`、`npm run lint` 和 `npm run build`。界面通过实际浏览器人工检查，不新增 UI 单元测试或布局断言。界面规范见 [DESIGN.md](DESIGN.md)，工程约定见 [AGENTS.md](AGENTS.md)。

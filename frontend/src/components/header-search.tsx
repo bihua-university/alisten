@@ -1,13 +1,12 @@
-import type { ViewRef } from 'nsh'
 import type { MusicSearchSelection } from '@/types'
-import { createMotion, effect, Overlay, signal, Text, View } from 'nsh'
-import { Input } from 'nsh/base'
+import { createSignal, For, onCleanup, Show } from 'solid-js'
 import { useStore } from '@/hooks/use-store'
 import { historyStore } from '@/stores/history-store'
 import { websocketStore } from '@/stores/websocket-store'
-import { brand, font, foreground, inputBorder, muted, subtle } from '@/theme'
+import { css } from '@/styles'
+import { brand, font, foreground, inputBorder, muted } from '@/theme'
 import { Icon } from './icon'
-import { IconButton } from './ui'
+import { IconButton, Input, Popover } from './ui'
 
 export function HeaderSearch(props: {
   query: string
@@ -17,23 +16,18 @@ export function HeaderSearch(props: {
   onOpenChange: (open: boolean) => void
   onSearch: (selection: Omit<MusicSearchSelection, 'id'>) => void
 }) {
-  let anchor: ViewRef | undefined
+  let containerEl: HTMLDivElement | undefined
   const connected = useStore(websocketStore, state => state.connectionStatus === 'connected')
   const history = useStore(historyStore, state => state.searchHistory)
   const enabled = useStore(historyStore, state => state.enableSearchHistory)
-  const popup = createMotion()
-  const anchorWidth = signal(0)
-  effect(() => {
-    if (props.open) {
-      void popup.play({
-        duration: 200,
-        keyframes: [
-          { opacity: 0, translateY: -8, scale: 0.96 },
-          { opacity: 1, translateY: 0, scale: 1 },
-        ],
-      })
-    }
-  })
+  const [anchorWidth, setAnchorWidth] = createSignal(0)
+  const updateWidth = () => {
+    if (containerEl)
+      setAnchorWidth(containerEl.getBoundingClientRect().width)
+  }
+  let widthObserver: ResizeObserver | undefined
+  onCleanup(() => widthObserver?.disconnect())
+
   const source = () => props.initialSearch?.source ?? 'netease'
   const mode = () => props.initialSearch?.mode ?? 'all'
   const submit = () => {
@@ -41,8 +35,18 @@ export function HeaderSearch(props: {
       props.onSearch({ keyword: props.query.trim(), source: source(), mode: mode() })
   }
   return (
-    <View ref={anchor} onLayout={({ bounds }) => anchorWidth.set(bounds.size.width)} style={{ flex: 1, minWidth: 0 }}>
-      <View style={{ height: 48, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, borderWidth: 1, borderColor: props.open ? brand : inputBorder, borderRadius: 24, backgroundColor: '#1f1f1f' }}>
+    <div
+      ref={(el) => {
+        containerEl = el
+        updateWidth()
+        if (typeof ResizeObserver !== 'undefined') {
+          widthObserver = new ResizeObserver(updateWidth)
+          widthObserver.observe(el)
+        }
+      }}
+      style={css({ flex: 1, minWidth: 0 })}
+    >
+      <div style={css({ display: 'flex', height: 48, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, borderWidth: 1, borderColor: props.open ? brand : inputBorder, borderRadius: 24, backgroundColor: '#1f1f1f' })}>
         <Icon name="Search" size={22} />
         <Input
           accessibilityLabel="搜索音乐"
@@ -52,46 +56,46 @@ export function HeaderSearch(props: {
           onSubmit={submit}
           returnKeyType="search"
           placeholder="想播放什么？"
-          style={{ flex: 1, color: foreground, placeholderColor: subtle, fontSize: font().fontSize }}
+          style={{ flex: 1, minWidth: 0, color: foreground, fontSize: font().fontSize }}
         />
-        <If when={props.query}>
+        <Show when={props.query}>
           <IconButton icon="X" label="清空顶部搜索" onPress={() => props.onSearch({ keyword: '', source: source(), mode: mode() })} />
-        </If>
-      </View>
-      <If when={props.open && enabled() && history().length > 0}>
-        <Overlay
-          anchor={anchor}
+        </Show>
+      </div>
+      <Show when={props.open && enabled() && history().length > 0}>
+        <Popover
+          anchor={() => containerEl}
           placement="bottom"
           align="start"
           offset={12}
-          onPressOutside={() => props.onOpenChange(false)}
-          onCancel={() => props.onOpenChange(false)}
-          style={[{ width: anchorWidth(), padding: 16, gap: 6, borderWidth: 1, borderColor: '#333337', borderRadius: 12, backgroundColor: '#242427', boxShadow: '0 12px 32px rgba(0,0,0,0.24)', transformOrigin: 'top center' }, popup.style]}
+          onClose={() => props.onOpenChange(false)}
+          style={{ width: anchorWidth(), padding: 16, transformOrigin: 'top center' }}
         >
-          <Text style={[font(-2), { color: muted }]}>最近搜索</Text>
-          <Each of={history().slice(0, 4)} key={item => `${item.query}:${item.platform}:${item.searchMode}`}>
-            {item => (
-              <View
-                role="button"
-                class="cursor-pointer"
-                accessibilityLabel={item().query}
-                onPress={() => {
-                  props.onQueryChange(item().query)
-                  props.onSearch({
-                    keyword: item().query,
-                    source: item().platform === 'qq' ? 'qq' : 'netease',
-                    mode: item().searchMode === 'all' ? 'all' : item().searchMode === 'playlist' ? 'playlist' : 'song',
-                  })
-                }}
-                style={{ flexDirection: 'row', alignItems: 'center', gap: 10, padding: 8, borderRadius: 8 }}
-              >
-                <Icon name="Clock3" size={16} />
-                <Text style={[font(-1), { color: foreground, flex: 1, numberOfLines: 1 }]}>{item().query}</Text>
-              </View>
-            )}
-          </Each>
-        </Overlay>
-      </If>
-    </View>
+          <div style={css({ display: 'flex', flexDirection: 'column', gap: 6 })}>
+            <span style={css(font(-2), { color: muted })}>最近搜索</span>
+            <For each={history().slice(0, 4)}>
+              {item => (
+                <button
+                  type="button"
+                  aria-label={item.query}
+                  onClick={() => {
+                    props.onQueryChange(item.query)
+                    props.onSearch({
+                      keyword: item.query,
+                      source: item.platform === 'qq' ? 'qq' : 'netease',
+                      mode: item.searchMode === 'all' ? 'all' : item.searchMode === 'playlist' ? 'playlist' : 'song',
+                    })
+                  }}
+                  style={css({ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 10, padding: 8, borderRadius: 8, backgroundColor: 'transparent', cursor: 'pointer' })}
+                >
+                  <Icon name="Clock3" size={16} />
+                  <span class="truncate" style={css(font(-1), { color: foreground, flex: 1, minWidth: 0, textAlign: 'left' })}>{item.query}</span>
+                </button>
+              )}
+            </For>
+          </div>
+        </Popover>
+      </Show>
+    </div>
   )
 }

@@ -46,10 +46,7 @@ async fn main() -> Result<()> {
         .filter(|value| !value.is_empty());
     let auth_mode =
         auth::AuthMode::from_env(&std::env::var("AUTH_MODE").unwrap_or_else(|_| "optional".into()));
-    let allow_guests = auth_mode != auth::AuthMode::Required
-        && std::env::var("ALLOW_GUESTS")
-            .map(|value| value != "false")
-            .unwrap_or(true);
+    let allow_guests = true;
     let authenticator = Arc::new(auth::Authenticator::new(
         std::env::var("AUTH_JWKS_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8083/api/user/.well-known/jwks.json".into()),

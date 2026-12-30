@@ -2,67 +2,81 @@ package netease
 
 import (
 	"encoding/json"
-
-	"github.com/tidwall/gjson"
+	"errors"
+	"net/url"
+	"strconv"
 
 	pb "github.com/bihua-university/alisten/internal/proto/musichub"
+	"github.com/tidwall/gjson"
+)
+
+const (
+	detailBatchSize = 400
+	playlistLimit   = 1000
 )
 
 // GetSongDetail 批量获取歌曲详情
 func (c *Client) GetSongDetail(songIDs []string) ([]*pb.Music, error) {
-	if len(songIDs) == 0 {
+	var valid []map[string]any
+	for _, id := range songIDs {
+		if n, err := strconv.ParseInt(id, 10, 64); err == nil && n > 0 {
+			valid = append(valid, map[string]any{"id": n})
+		}
+	}
+	if len(valid) == 0 {
 		return nil, nil
 	}
 
-	cList := make([]map[string]any, 0, len(songIDs))
-	for _, id := range songIDs {
-		cList = append(cList, map[string]any{"id": id})
+	byID := make(map[string]*pb.Music, len(valid))
+	for i := 0; i < len(valid); i += detailBatchSize {
+		end := min(i+detailBatchSize, len(valid))
+		cJSON, _ := json.Marshal(valid[i:end])
+		body, err := c.requestEAPI("/api/v3/song/detail", map[string]any{"c": string(cJSON)}, true)
+		if err != nil {
+			return nil, err
+		}
+		gjson.ParseBytes(body).Get("songs").ForEach(func(_, item gjson.Result) bool {
+			m := parseMusic(item)
+			byID[m.Id] = m
+			return true
+		})
 	}
-	cJSON, _ := json.Marshal(cList)
-	idsJSON, _ := json.Marshal(songIDs)
 
-	body, err := c.request(detailAPI, map[string]any{
-		"c":   string(cJSON),
-		"ids": string(idsJSON),
-	}, true)
-	if err != nil {
-		return nil, err
+	data := make([]*pb.Music, 0, len(byID))
+	for _, item := range valid {
+		id := strconv.FormatInt(item["id"].(int64), 10)
+		if m, ok := byID[id]; ok {
+			data = append(data, m)
+			delete(byID, id)
+		}
 	}
-
-	var data []*pb.Music
-	gjson.ParseBytes(body).Get("songs").ForEach(func(_, item gjson.Result) bool {
-		data = append(data, parseMusic(item))
-		return true
-	})
 	return data, nil
 }
 
 // PlaylistSongs 获取歌单的全部歌曲
 func (c *Client) PlaylistSongs(playlistID string) ([]*pb.Music, error) {
-	body, err := c.request(playlistAPI, map[string]any{
-		"id":         playlistID,
-		"n":          0,
-		"csrf_token": "",
+	body, err := c.requestWeb("/api/v6/playlist/detail", url.Values{
+		"id": {playlistID},
+		"n":  {strconv.Itoa(playlistLimit)},
 	}, true)
 	if err != nil {
 		return nil, err
 	}
 
-	result := gjson.ParseBytes(body)
-	if err := checkCode(result); err != nil {
-		return nil, err
+	result := gjson.GetBytes(body, "playlist")
+	if !result.Exists() {
+		return nil, errors.New("netease playlist not found or unavailable")
 	}
 
 	var songIDs []string
-	result.Get("playlist.trackIds").ForEach(func(_, tid gjson.Result) bool {
+	result.Get("trackIds").ForEach(func(_, tid gjson.Result) bool {
 		songIDs = append(songIDs, tid.Get("id").String())
 		return true
 	})
 
 	var data []*pb.Music
-	const batchSize = 500
-	for i := 0; i < len(songIDs); i += batchSize {
-		end := min(i+batchSize, len(songIDs))
+	for i := 0; i < len(songIDs); i += detailBatchSize {
+		end := min(i+detailBatchSize, len(songIDs))
 		batch, err := c.GetSongDetail(songIDs[i:end])
 		if err != nil {
 			continue // 跳过失败的批次，保持部分结果可用

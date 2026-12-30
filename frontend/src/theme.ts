@@ -1,7 +1,8 @@
-import type { TextStyle, ViewStyle } from 'nsh'
-import { reduceMotion, windowSize } from 'nsh'
+import type { StyleInput } from './styles'
 import { performanceStore } from '@/stores/performance-store'
-import { performanceRevision, uiFontSize } from '@/utils/ui-settings'
+import { performanceRevision, reduceMotion, uiFontSize, windowSize } from '@/utils/ui-settings'
+
+export { reduceMotion, windowSize }
 
 export const brand = '#68d268'
 export const content = '#121212'
@@ -44,39 +45,39 @@ export function palette() {
   }
 }
 
-export function font(offset = 0): TextStyle {
-  return { fontSize: uiFontSize() + offset }
+export function font(offset = 0): { fontSize: string } {
+  return { fontSize: `${uiFontSize() + offset}px` }
 }
 
-export function text(offset = 0, color: string = foreground): TextStyle {
-  return { fontSize: uiFontSize() + offset, color }
+export function text(offset = 0, color: string = foreground): { fontSize: string, color: string } {
+  return { fontSize: `${uiFontSize() + offset}px`, color }
 }
 
-export function compact() {
+export function compact(): boolean {
   return windowSize().width <= 767
 }
 
-export function motionDuration(duration: number) {
+export function motionDuration(duration: number): number {
   performanceRevision()
   if (reduceMotion() || performanceStore.state.level === 'off' || performanceStore.state.reducedMotion)
     return 0
   return performanceStore.state.level === 'low' ? Math.min(duration, 160) : duration
 }
 
-export const controlBase: ViewStyle = {
+export const controlBase: StyleInput = {
   minHeight: 36,
   paddingHorizontal: 14,
   paddingVertical: 8,
   borderRadius: 8,
+  display: 'inline-flex',
   alignItems: 'center',
   justifyContent: 'center',
   cursor: 'pointer',
-  transitionProperty: 'colors, opacity, transform',
-  transitionDuration: 150,
+  transitionProperty: 'background-color, color, opacity, transform',
+  transitionDuration: '150ms',
 }
 
-export const focusRing: ViewStyle = {
-  outlineWidth: 2,
-  outlineColor: brand,
+export const focusRing: StyleInput = {
+  outline: `2px solid ${brand}`,
   outlineOffset: 3,
 }

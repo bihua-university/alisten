@@ -1,4 +1,5 @@
 import type { PlayMode, User } from '@/types'
+import { saveGuestProfile } from '@/utils/api'
 import { localStorage } from '@/utils/storage'
 import { generateGravatarUrl } from '@/utils/user'
 import { authStore } from './auth-store'
@@ -10,7 +11,8 @@ function getStorageItem<T>(key: string, defaultValue: T): T {
   try {
     const item = localStorage.getItem(key)
     return item ? JSON.parse(item) : defaultValue
-  } catch {
+  }
+  catch {
     return defaultValue
   }
 }
@@ -77,28 +79,33 @@ class UserSettingsStore extends Store<UserSettingsState> {
       const data = await websocketStore.request('settings.set', { playMode: mode })
       this.applyPlayMode(data.playMode)
       return true
-    } catch (error) {
+    }
+    catch (error) {
       notificationStore.error(error instanceof Error ? error.message : '切换播放模式失败')
       return false
     }
   }
 
   async syncUserSettings(profile = { name: this.state.userName, email: this.state.userEmail }) {
-    if (!profile.name)
-      return true
-    const clientTimeMs = Date.now()
+    const name = profile.name.trim() || '匿名用户'
     try {
       if (authStore.state.account) {
-        await authStore.updateProfile(profile.name, authStore.state.account.avatar)
-      } else {
-        const res = await websocketStore.request('member.update', {
-          name: profile.name,
-          clientTimeMs,
-        })
-        websocketStore.recordClockSample(clientTimeMs, Date.now(), res.serverTimeMs)
+        await authStore.updateProfile(name, authStore.state.account.avatar)
+      }
+      else {
+        await saveGuestProfile(name)
+        if (websocketStore.state.connectionStatus === 'connected') {
+          try {
+            const clientTimeMs = Date.now()
+            const res = await websocketStore.request('member.update', { name, clientTimeMs })
+            websocketStore.recordClockSample(clientTimeMs, Date.now(), res.serverTimeMs)
+          }
+          catch {}
+        }
       }
       return true
-    } catch (error) {
+    }
+    catch (error) {
       notificationStore.error(error instanceof Error ? error.message : '同步用户信息失败')
       return false
     }
@@ -108,7 +115,8 @@ class UserSettingsStore extends Store<UserSettingsState> {
     try {
       const data = await websocketStore.request('settings.get', {})
       this.applyPlayMode(data.playMode)
-    } catch (error) {
+    }
+    catch (error) {
       console.warn('拉取设置失败:', error instanceof Error ? error.message : error)
     }
   }

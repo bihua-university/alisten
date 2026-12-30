@@ -1,11 +1,11 @@
-import type { Signal } from 'nsh'
+import type { Accessor } from 'solid-js'
 import type { Store } from '@/stores/store-base'
-import { cleanup, signal } from 'nsh'
+import { createSignal, onCleanup } from 'solid-js'
 
-export function useStore<T extends Record<string, any>, S>(store: Store<T>, selector: (state: T) => S): Signal<S> {
-  const value = signal(selector(store.state))
-  const update = () => value.set(selector(store.state))
+export function useStore<T extends Record<string, any>, S>(store: Store<T>, selector: (state: T) => S): Accessor<S> {
+  const [value, setValue] = createSignal<S>(selector(store.state) as never)
+  const update = () => setValue(() => selector(store.state))
   store.addEventListener('change', update)
-  cleanup(() => store.removeEventListener('change', update))
-  return value
+  onCleanup(() => store.removeEventListener('change', update))
+  return () => value()
 }

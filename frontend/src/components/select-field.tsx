@@ -1,8 +1,9 @@
-import type { ViewRef, ViewStyle } from 'nsh'
-import { effect, Keyboard, Overlay, Scroll, signal, Text, View, windowSize } from 'nsh'
-import { Button } from 'nsh/base'
-import { brand, compact, focusRing, font, palette } from '@/theme'
+import type { StyleInput } from '@/styles'
+import { createSignal, For, onCleanup, Show } from 'solid-js'
+import { css } from '@/styles'
+import { brand, compact, font, palette } from '@/theme'
 import { Icon } from './icon'
+import { Popover } from './ui'
 
 export function SelectField(props: {
   label: string
@@ -11,72 +12,170 @@ export function SelectField(props: {
   onChange: (value: string) => void
   disabled?: boolean
   fullWidth?: boolean
-  style?: ViewStyle
+  style?: StyleInput
 }) {
-  const open = signal(false)
-  const anchorWidth = signal(0)
+  const [open, setOpen] = createSignal(false)
+  const [anchorWidth, setAnchorWidth] = createSignal(0)
   const colors = palette()
-  let anchor: ViewRef | undefined
-  effect(() => {
+  let triggerEl: HTMLButtonElement | undefined
+  let listEl: HTMLDivElement | undefined
+
+  let widthObserver: ResizeObserver | undefined
+  const updateWidth = () => {
+    if (triggerEl)
+      setAnchorWidth(triggerEl.getBoundingClientRect().width)
+  }
+  onCleanup(() => widthObserver?.disconnect())
+
+  const choose = (value: string) => {
+    setOpen(false)
+    if (value !== props.value)
+      props.onChange(value)
+  }
+
+  const focusOption = (index: number) => {
+    requestAnimationFrame(() => {
+      const options = listEl?.querySelectorAll<HTMLButtonElement>('button[role="option"]')
+      if (!options?.length)
+        return
+      const target = Math.max(0, Math.min(index, options.length - 1))
+      options[target]?.focus()
+    })
+  }
+
+  const selectedIndex = () => Math.max(0, props.items.findIndex(item => item.value === props.value))
+
+  const onTriggerKeyDown = (e: KeyboardEvent) => {
     if (props.disabled)
-      open.set(false)
-  })
+      return
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      setOpen(true)
+      focusOption(selectedIndex())
+    }
+  }
+
+  const onListKeyDown = (e: KeyboardEvent) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')
+      return
+    e.preventDefault()
+    const options = Array.from(listEl?.querySelectorAll<HTMLButtonElement>('button[role="option"]') ?? [])
+    const current = options.indexOf(document.activeElement as HTMLButtonElement)
+    const next = e.key === 'ArrowDown' ? current + 1 : current - 1
+    const wrapped = (next + options.length) % Math.max(1, options.length)
+    options[wrapped]?.focus()
+  }
+
   return (
-    <View ref={anchor} onLayout={({ bounds }) => anchorWidth.set(bounds.size.width)} style={{ width: props.fullWidth ? '100%' : undefined, minWidth: 0, maxWidth: '100%' }}>
-      <Button
-        role="combobox"
-        accessibilityLabel={`${props.label}，${props.items.find(item => item.value === props.value)?.title || ''}${open() ? '，已展开' : ''}`}
-        selected={open()}
-        disabled={props.disabled}
-        disabledStyle={{ opacity: 0.45 }}
-        focusStyle={focusRing}
-        onPress={() => {
-          if (compact())
-            Keyboard.dismiss()
-          open.update(value => !value)
+    <div style={css({ width: props.fullWidth ? '100%' : undefined, minWidth: 0, maxWidth: '100%' })}>
+      <button
+        ref={(el) => {
+          triggerEl = el
+          updateWidth()
+          if (typeof ResizeObserver !== 'undefined') {
+            widthObserver?.disconnect()
+            widthObserver = new ResizeObserver(updateWidth)
+            widthObserver.observe(el)
+          }
         }}
-        style={[{ minHeight: compact() ? 48 : 40, minWidth: 128, maxWidth: '100%', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, paddingHorizontal: 14, paddingVertical: 10, borderWidth: 1, borderColor: open() ? brand : colors.inputBorder, borderRadius: 8, backgroundColor: colors.input, cursor: 'pointer' }, props.style]}
+        type="button"
+        role="combobox"
+        aria-expanded={open() ? 'true' : 'false'}
+        aria-haspopup="listbox"
+        aria-label={`${props.label}，${props.items.find(item => item.value === props.value)?.title || ''}${open() ? '，已展开' : ''}`}
+        disabled={props.disabled}
+        onClick={() => {
+          updateWidth()
+          if (compact())
+            (document.activeElement as HTMLElement | null)?.blur()
+          setOpen(value => !value)
+        }}
+        onKeyDown={onTriggerKeyDown}
+        style={css({
+          display: 'flex',
+          flexDirection: 'row',
+          minHeight: compact() ? 48 : 40,
+          minWidth: 128,
+          width: props.fullWidth ? '100%' : undefined,
+          maxWidth: '100%',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          paddingHorizontal: 14,
+          paddingVertical: 10,
+          borderWidth: 1,
+          borderColor: open() ? brand : colors.inputBorder,
+          borderRadius: 8,
+          backgroundColor: colors.input,
+          opacity: props.disabled ? 0.45 : 1,
+          cursor: props.disabled ? 'default' : 'pointer',
+        }, props.style)}
       >
-        <Text style={[font(compact() ? 2 : 0), { flex: 1, minWidth: 0, color: colors.foreground, numberOfLines: 1 }]}>{props.items.find(item => item.value === props.value)?.title}</Text>
+        <span class="truncate" style={css(font(compact() ? 2 : 0), { flex: 1, minWidth: 0, textAlign: 'left', color: colors.foreground })}>
+          {props.items.find(item => item.value === props.value)?.title}
+        </span>
         <Icon name="ChevronDown" size={18} color={colors.muted} />
-      </Button>
-      <If when={open() && !props.disabled}>
-        <Overlay
-          anchor={anchor}
+      </button>
+      <Show when={open() && !props.disabled}>
+        <Popover
+          anchor={() => triggerEl}
           placement="bottom"
           align="end"
           offset={8}
-          margin={16}
-          onPressOutside={() => open.set(false)}
-          onCancel={() => open.set(false)}
-          style={{ width: Math.min(Math.max(anchorWidth(), 240), Math.max(0, windowSize().width - 32)), maxHeight: Math.min(360, windowSize().height - 32), padding: 8, borderWidth: 1, borderColor: colors.inputBorder, borderRadius: 12, backgroundColor: colors.popover }}
+          onClose={() => setOpen(false)}
+          style={{
+            width: Math.min(Math.max(anchorWidth(), 240), Math.max(0, window.innerWidth - 32)),
+            padding: 8,
+          }}
         >
-          <Scroll keyboardShouldPersistTaps="handled" style={{ minHeight: 0, flexShrink: 1, maxHeight: Math.min(344, Math.max(80, windowSize().height * 0.5)) }} contentStyle={{ gap: 4 }}>
-            <View role="listbox" accessibilityLabel={props.label} style={{ gap: 4 }}>
-              <Each of={props.items} key={item => item.value}>
-                {item => (
-                  <Button
-                    role="option"
-                    accessibilityLabel={item().title}
-                    selected={item().value === props.value}
-                    focusStyle={focusRing}
-                    activeStyle={{ opacity: 0.75 }}
-                    onPress={() => {
-                      open.set(false)
-                      if (item().value !== props.value)
-                        props.onChange(item().value)
-                    }}
-                    style={{ minHeight: compact() ? 60 : 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 16, paddingHorizontal: 16, paddingVertical: compact() ? 16 : 12, borderRadius: 8, backgroundColor: item().value === props.value ? colors.accent : 'transparent', cursor: 'pointer' }}
-                  >
-                    <Text style={[font(compact() ? 4 : 0), { flex: 1, minWidth: 0, color: item().value === props.value ? brand : colors.foreground, fontWeight: '500' }]}>{item().title}</Text>
-                    <If when={item().value === props.value}><Icon name="Check" size={20} color={brand} /></If>
-                  </Button>
-                )}
-              </Each>
-            </View>
-          </Scroll>
-        </Overlay>
-      </If>
-    </View>
+          <div
+            ref={(el) => {
+              listEl = el
+            }}
+            class="scroll-y"
+            role="listbox"
+            aria-label={props.label}
+            onKeyDown={onListKeyDown}
+            style={css({ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: Math.min(344, Math.max(80, window.innerHeight * 0.5)) })}
+          >
+            <For each={props.items}>
+              {item => (
+                <button
+                  type="button"
+                  role="option"
+                  aria-label={item.title}
+                  aria-selected={item.value === props.value ? 'true' : 'false'}
+                  onClick={() => choose(item.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      choose(item.value)
+                    }
+                  }}
+                  style={css({
+                    display: 'flex',
+                    flexDirection: 'row',
+                    minHeight: compact() ? 60 : 44,
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 16,
+                    paddingHorizontal: 16,
+                    paddingVertical: compact() ? 16 : 12,
+                    borderRadius: 8,
+                    backgroundColor: item.value === props.value ? colors.accent : 'transparent',
+                    cursor: 'pointer',
+                  })}
+                >
+                  <span class="truncate" style={css(font(compact() ? 4 : 0), { flex: 1, minWidth: 0, textAlign: 'left', color: item.value === props.value ? brand : colors.foreground, fontWeight: '500' })}>{item.title}</span>
+                  <Show when={item.value === props.value}>
+                    <Icon name="Check" size={20} color={brand} />
+                  </Show>
+                </button>
+              )}
+            </For>
+          </div>
+        </Popover>
+      </Show>
+    </div>
   )
 }

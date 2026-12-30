@@ -1,9 +1,11 @@
 package netease
 
 import (
-	"github.com/tidwall/gjson"
+	"net/url"
+	"strconv"
 
 	pb "github.com/bihua-university/alisten/internal/proto/musichub"
+	"github.com/tidwall/gjson"
 )
 
 // 网易云搜索类型
@@ -45,7 +47,7 @@ func (c *Client) SearchPlaylist(keyword string) (*pb.PlaylistResult, error) {
 		data = append(data, &pb.Playlist{
 			Id:         item.Get("id").String(),
 			Name:       item.Get("name").String(),
-			PictureUrl: item.Get("coverImgUrl").String(),
+			PictureUrl: secureURL(item.Get("coverImgUrl").String()),
 			Desc:       item.Get("description").String(),
 			Creator:    item.Get("creator.nickname").String(),
 			PlayCount:  item.Get("playCount").Int(),
@@ -61,10 +63,10 @@ func (c *Client) SearchPlaylist(keyword string) (*pb.PlaylistResult, error) {
 
 // GetSimilarSongs 获取相似歌曲，返回歌曲 ID 列表
 func (c *Client) GetSimilarSongs(songID string) ([]string, error) {
-	body, err := c.request(similarSongAPI, map[string]any{
-		"songid": songID,
-		"limit":  50,
-		"offset": 0,
+	body, err := c.requestWeb("/api/discovery/simiSong", url.Values{
+		"songid": {songID},
+		"limit":  {"50"},
+		"offset": {"0"},
 	}, true)
 	if err != nil {
 		return nil, err
@@ -78,25 +80,17 @@ func (c *Client) GetSimilarSongs(songID string) ([]string, error) {
 	return ids, nil
 }
 
-// cloudSearch 调用网易云搜索接口，返回 result 节点
+// cloudSearch 调用网页端云搜索接口，只缓存成功响应。
 func (c *Client) cloudSearch(keyword string, searchType int) (gjson.Result, error) {
-	body, err := c.requestLinux(searchAPI, map[string]any{
-		"method": "POST",
-		"url":    "http://music.163.com/api/cloudsearch/pc",
-		"params": map[string]any{
-			"s":      keyword,
-			"type":   searchType,
-			"offset": 0,
-			"limit":  100,
-		},
+	body, err := c.requestWeb("/api/cloudsearch/pc", url.Values{
+		"s":      {keyword},
+		"type":   {strconv.Itoa(searchType)},
+		"offset": {"0"},
+		"limit":  {"100"},
+		"total":  {"true"},
 	}, true)
 	if err != nil {
 		return gjson.Result{}, err
 	}
-
-	result := gjson.ParseBytes(body)
-	if err := checkCode(result); err != nil {
-		return gjson.Result{}, err
-	}
-	return result.Get("result"), nil
+	return gjson.GetBytes(body, "result"), nil
 }

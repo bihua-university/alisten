@@ -1,9 +1,11 @@
-import { createAnimatedValue, Easing, effect, signal, Text, View } from 'nsh'
-import { Button } from 'nsh/base'
-import { brand, focusRing, font, foreground, motionDuration, muted } from '@/theme'
+import { createSignal, onCleanup } from 'solid-js'
+import { css } from '@/styles'
+import { brand, font, foreground, motionDuration, muted, surface } from '@/theme'
 import HistoryPage from './history-page'
 import QueuePage from './queue-page'
 import { IconButton } from './ui'
+
+interface TabRect { left: number, width: number }
 
 export function PlaylistPanel(props: {
   active: 'queue' | 'history'
@@ -11,89 +13,158 @@ export function PlaylistPanel(props: {
   onClose: () => void
   onSearch: () => void
 }) {
-  const width = signal(0)
-  const queueWidth = signal(0)
-  const queueTextWidth = signal(0)
-  const historyTextWidth = signal(0)
-  const position = createAnimatedValue(props.active === 'history' ? 1 : 0)
-  let initial = true
-  effect(() => {
-    const target = props.active === 'history' ? 1 : 0
-    const duration = motionDuration(280)
-    if (initial || !duration) {
-      position.set(target)
-      initial = false
-    } else {
-      // One native value keeps the indicator and both pages in sync, even
-      // when the user reverses direction before the transition finishes.
-      void position.timing(target, { duration, easing: Easing.out(Easing.cubic) })
+  let tablist: HTMLDivElement | undefined
+  let queueLabel: HTMLSpanElement | undefined
+  let historyLabel: HTMLSpanElement | undefined
+  let observer: ResizeObserver | undefined
+  let readyFrame = 0
+
+  const [rects, setRects] = createSignal<{ queue: TabRect, history: TabRect } | null>(null)
+  const [canAnimateIndicator, setCanAnimateIndicator] = createSignal(false)
+
+  const measure = () => {
+    if (!tablist || !queueLabel || !historyLabel)
+      return
+    const base = tablist.getBoundingClientRect()
+    const q = queueLabel.getBoundingClientRect()
+    const h = historyLabel.getBoundingClientRect()
+    const next = {
+      queue: { left: q.left - base.left, width: q.width },
+      history: { left: h.left - base.left, width: h.width },
     }
-    return () => position.stop()
+    setRects(next)
+  }
+
+  onCleanup(() => {
+    observer?.disconnect()
+    cancelAnimationFrame(readyFrame)
   })
 
+  const indicator = () => {
+    const all = rects()
+    return all ? (props.active === 'history' ? all.history : all.queue) : null
+  }
+
+  const pageTransition = () => `transform ${motionDuration(280)}ms cubic-bezier(0.22, 1, 0.36, 1)`
+
   return (
-    <View style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
-      <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 12 }}>
-        <View role="tablist" accessibilityLabel="播放列表" style={{ flexDirection: 'row', gap: 20 }}>
-          <Button
-            role="tab"
-            accessibilityLabel="队列"
-            selected={props.active === 'queue'}
-            onPress={() => props.onSelect('queue')}
-            onLayout={({ bounds }) => queueWidth.set(bounds.size.width)}
-            focusStyle={focusRing}
-            style={{ minHeight: 40, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 8, justifyContent: 'center', cursor: 'pointer' }}
-          >
-            <Text onLayout={({ bounds }) => queueTextWidth.set(bounds.size.width)} style={[font(), { color: props.active === 'queue' ? foreground : muted, fontWeight: '600' }]}>队列</Text>
-          </Button>
-          <Button
-            role="tab"
-            accessibilityLabel="最近播放"
-            selected={props.active === 'history'}
-            onPress={() => props.onSelect('history')}
-            focusStyle={focusRing}
-            style={{ minHeight: 40, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 8, justifyContent: 'center', cursor: 'pointer' }}
-          >
-            <Text onLayout={({ bounds }) => historyTextWidth.set(bounds.size.width)} style={[font(), { color: props.active === 'history' ? foreground : muted, fontWeight: '600' }]}>最近播放</Text>
-          </Button>
-          <View style={{
-            position: 'absolute',
-            left: 0,
-            bottom: 0,
-            width: queueTextWidth() || 1,
-            height: 3,
-            borderRadius: 2,
-            backgroundColor: brand,
-            opacity: queueTextWidth() && historyTextWidth() ? 1 : 0,
-            transformOrigin: 'left center',
-            transform: [
-              { translateX: position.mul(queueWidth() + 20).add(14) },
-              { scaleX: position.mul(historyTextWidth() / (queueTextWidth() || 1) - 1).add(1) },
-            ],
-            pointerEvents: 'none',
+    <div style={css({ flex: 1, minHeight: 0, minWidth: 0, display: 'flex', flexDirection: 'column' })}>
+      <div style={css({ height: 56, flexShrink: 0, display: 'flex', flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, borderBottom: `1px solid ${surface}` })}>
+        <div
+          ref={(el) => {
+            tablist = el
+            observer = new ResizeObserver(() => {
+              measure()
+              if (!canAnimateIndicator() && rects()) {
+                cancelAnimationFrame(readyFrame)
+                readyFrame = requestAnimationFrame(() => setCanAnimateIndicator(true))
+              }
+            })
+            observer.observe(el)
+            if (queueLabel)
+              observer.observe(queueLabel)
+            if (historyLabel)
+              observer.observe(historyLabel)
+            measure()
           }}
+          role="tablist"
+          aria-label="播放列表"
+          style={css({ position: 'relative', alignSelf: 'stretch', display: 'flex', flexDirection: 'row', alignItems: 'stretch', gap: 24 })}
+        >
+          <button
+            type="button"
+            role="tab"
+            class="playlist-tab"
+            aria-label="队列"
+            aria-selected={props.active === 'queue' ? 'true' : 'false'}
+            onClick={() => props.onSelect('queue')}
+            style={css(font(), { display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0, color: props.active === 'queue' ? foreground : muted, fontWeight: '600' })}
+          >
+            <span ref={(el) => {
+              queueLabel = el
+              observer?.observe(el)
+            }}
+            >
+              队列
+            </span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="playlist-tab"
+            aria-label="最近播放"
+            aria-selected={props.active === 'history' ? 'true' : 'false'}
+            onClick={() => props.onSelect('history')}
+            style={css(font(), { display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0, color: props.active === 'history' ? foreground : muted, fontWeight: '600' })}
+          >
+            <span ref={(el) => {
+              historyLabel = el
+              observer?.observe(el)
+            }}
+            >
+              最近播放
+            </span>
+          </button>
+          <div
+            aria-hidden="true"
+            style={css({
+              position: 'absolute',
+              left: 0,
+              bottom: -1,
+              height: 3,
+              borderRadius: 2,
+              backgroundColor: brand,
+              pointerEvents: 'none',
+              width: indicator()?.width ?? 0,
+              opacity: indicator() ? 1 : 0,
+              transform: `translateX(${indicator()?.left ?? 0}px)`,
+              transitionProperty: 'transform, width, opacity',
+              transitionDuration: canAnimateIndicator() ? `${motionDuration(280)}ms` : '0ms',
+              transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            })}
           />
-        </View>
-        <View style={{ flex: 1 }} />
+        </div>
+        <div style={css({ flex: 1 })} />
         <IconButton icon="X" label="关闭侧栏" onPress={props.onClose} />
-      </View>
-      <View
-        onLayout={({ bounds }) => width.set(bounds.size.width)}
-        style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}
-      >
-        <View
-          accessibilityElementsHidden={props.active !== 'queue'}
-          style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, minHeight: 0, transform: [{ translateX: position.mul(-width()) }], pointerEvents: props.active === 'queue' ? 'auto' : 'none' }}
+      </div>
+      <div style={css({ position: 'relative', flex: 1, minHeight: 0, minWidth: 0, overflow: 'hidden' })}>
+        <div
+          aria-hidden={props.active !== 'queue' ? 'true' : 'false'}
+          inert={props.active !== 'queue'}
+          style={css({
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: '100%',
+            height: '100%',
+            display: 'flex',
+            flexDirection: 'column',
+            transform: `translateX(${props.active === 'queue' ? 0 : -100}%)`,
+            transition: pageTransition(),
+            pointerEvents: props.active === 'queue' ? 'auto' : 'none',
+          })}
         >
           <QueuePage compact onSearch={props.onSearch} />
-        </View>
-        <View
-          accessibilityElementsHidden={props.active !== 'history'}
-          style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, minHeight: 0, transform: [{ translateX: position.sub(1).mul(-width()) }], pointerEvents: props.active === 'history' ? 'auto' : 'none' }}
+        </div>
+        <div
+          aria-hidden={props.active !== 'history' ? 'true' : 'false'}
+          inert={props.active !== 'history'}
+          style={css({
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: '100%',
+            height: '100%',
+            display: 'flex',
+            flexDirection: 'column',
+            transform: `translateX(${props.active === 'history' ? 0 : 100}%)`,
+            transition: pageTransition(),
+            pointerEvents: props.active === 'history' ? 'auto' : 'none',
+          })}
         >
           <HistoryPage compact />
-        </View>
-      </View>
-    </View>
+        </div>
+      </div>
+    </div>
   )
 }

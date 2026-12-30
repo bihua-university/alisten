@@ -29,6 +29,7 @@ type handler struct {
 	music        MusicBackend
 	livehouse    *livehouseRPC.Client
 	users        TokenAuthenticator
+	store        *Store
 	debug        bool
 	resolveGroup flightGroup[uint64, ResolvedSong]
 	resolveCache *ttlCache[uint64, ResolvedSong]
@@ -36,11 +37,12 @@ type handler struct {
 	recommenders *recommenderStore
 }
 
-func NewHandler(musicBackend MusicBackend, livehouse *livehouseRPC.Client, users TokenAuthenticator, debug bool, corsOrigins []string) http.Handler {
+func NewHandler(musicBackend MusicBackend, livehouse *livehouseRPC.Client, users TokenAuthenticator, store *Store, debug bool, corsOrigins []string) http.Handler {
 	h := &handler{
 		music:        musicBackend,
 		livehouse:    livehouse,
 		users:        users,
+		store:        store,
 		debug:        debug,
 		resolveCache: newTTLCache[uint64, ResolvedSong](5 * time.Second),
 		resolveSeed:  maphash.MakeSeed(),
@@ -50,45 +52,61 @@ func NewHandler(musicBackend MusicBackend, livehouse *livehouseRPC.Client, users
 	router.GET("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	router.POST("/api/music/pick", h.requireUser(h.pickMusic))
+	router.POST("/api/music/pick", h.pickMusic)
 	router.POST("/api/music/search", h.searchMusic)
 	router.POST("/api/music/searchsonglist", h.searchPlaylists)
-	router.POST("/api/music/recommend", h.requireUser(h.recommendMusic))
+	router.POST("/api/music/recommend", h.recommendMusic)
 	router.POST("/api/music/resolve", h.resolveMusic)
 	return httpx.CORS(httpx.CORSOptions{
 		AllowedOrigins:   corsOrigins,
 		AllowCredentials: true,
 		Methods:          "POST, GET, OPTIONS, PUT, DELETE",
-		Headers:          "token,content-type,accesstoken,authorization",
+		Headers:          "token,content-type,accesstoken,authorization,x-guest-id",
 		ExposeHeaders:    "Content-Length, Accept-Ranges, Content-Range",
 	})(logMiddleware(router))
 }
 
-type claimsContextKey struct{}
+func (h *handler) optionalClaims(r *http.Request) (*Claims, error) {
+	token := auth.Bearer(r)
+	if token == "" || h.users == nil {
+		return nil, nil
+	}
+	return h.users.Parse(token)
+}
 
-func (h *handler) requireUser(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if h.users == nil {
-			httpx.WriteJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "请先登录或重新登录"})
-			return
-		}
-		claims, err := h.users.Parse(auth.Bearer(r))
-		if err != nil {
-			httpx.WriteJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "请先登录或重新登录"})
-			return
-		}
-		next(w, r.WithContext(context.WithValue(r.Context(), claimsContextKey{}, claims)))
+func musicSubject(r *http.Request, claims *Claims, bodyGuestID string) (Subject, string, error) {
+	if claims != nil {
+		return Subject(claims.Subject), "", nil
+	}
+	guestID := guestIDFromRequest(r)
+	if guestID == "" {
+		guestID = strings.TrimSpace(bodyGuestID)
+	}
+	if !validGuestID(guestID) {
+		return "", guestID, ErrInvalid
+	}
+	return Subject("guest:" + guestID), guestID, nil
+}
+
+func writeMusicRoomError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrNotFound):
+		httpx.WriteJSON(w, http.StatusNotFound, ErrorResponse{Error: "房间不存在"})
+	case errors.Is(err, ErrPasswordRequired):
+		httpx.WriteJSON(w, http.StatusForbidden, ErrorResponse{Error: "请输入房间密码"})
+	case errors.Is(err, ErrPasswordWrong):
+		httpx.WriteJSON(w, http.StatusForbidden, ErrorResponse{Error: "房间密码错误"})
+	default:
+		writeError(w, err)
 	}
 }
 
-func authenticatedClaims(r *http.Request) *Claims {
-	claims, _ := r.Context().Value(claimsContextKey{}).(*Claims)
-	return claims
+func (h *handler) writeRPC(w http.ResponseWriter, r *http.Request, operation string, room RoomRequest, input any, target any, extraHeaders ...map[string]string) bool {
+	return h.writeRPCCredential(w, r, operation, auth.Bearer(r), room, input, target, extraHeaders...)
 }
 
-func (h *handler) writeRPC(w http.ResponseWriter, r *http.Request, operation string, room RoomRequest, input any, target any) bool {
-	credential := auth.Bearer(r)
-	if err := h.livehouse.Call(r.Context(), operation, room.HouseID, credential, input, target); err != nil {
+func (h *handler) writeRPCCredential(w http.ResponseWriter, r *http.Request, operation, credential string, room RoomRequest, input any, target any, extraHeaders ...map[string]string) bool {
+	if err := h.livehouse.Call(r.Context(), operation, room.HouseID, credential, input, target, extraHeaders...); err != nil {
 		writeRPCError(w, err)
 		return false
 	}
@@ -108,6 +126,26 @@ func (h *handler) pickMusic(w http.ResponseWriter, r *http.Request) {
 	var request PickRequest
 	if !decodeRequest(w, r, &request) {
 		return
+	}
+	claims, err := h.optionalClaims(r)
+	if err != nil {
+		httpx.WriteJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "请先登录或重新登录"})
+		return
+	}
+	subject, guestID, err := musicSubject(r, claims, request.GuestID)
+	if err != nil {
+		httpx.WriteJSON(w, http.StatusBadRequest, ErrorResponse{Error: "缺少游客身份标识"})
+		return
+	}
+	if len([]rune(strings.TrimSpace(request.UserName))) > 80 {
+		httpx.WriteJSON(w, http.StatusBadRequest, ErrorResponse{Error: "昵称过长"})
+		return
+	}
+	if h.store != nil {
+		if _, err := h.store.VerifyRoomPassword(r.Context(), request.HouseID, subject, request.Password); err != nil {
+			writeMusicRoomError(w, err)
+			return
+		}
 	}
 	source := music.ParseSource(request.Source)
 	if source == music.Unknown || source.String() != request.Source {
@@ -132,9 +170,39 @@ func (h *handler) pickMusic(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "点歌失败，无法获取音乐信息"})
 		return
 	}
-	displayName := strings.TrimSpace(authenticatedClaims(r).Name)
-	if displayName == "" {
-		displayName = "账号用户"
+	displayName, avatar, kind, credential := "", "", "", ""
+	var extraHeaders map[string]string
+	if claims != nil {
+		displayName = strings.TrimSpace(claims.Name)
+		if displayName == "" {
+			displayName = "账号用户"
+		}
+		avatar = claims.Avatar
+		kind = "account"
+		credential = auth.Bearer(r)
+	} else {
+		trimmedName := strings.TrimSpace(request.UserName)
+		if h.store != nil {
+			if trimmedName != "" {
+				if err := h.store.UpsertGuestProfile(r.Context(), subject, trimmedName, ""); err != nil {
+					writeError(w, err)
+					return
+				}
+			}
+			storedName, storedAvatar, err := h.store.GuestProfile(r.Context(), subject)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			displayName, avatar = storedName, storedAvatar
+		} else {
+			displayName = trimmedName
+		}
+		if displayName == "" {
+			displayName = defaultGuestName(guestID)
+		}
+		kind = "guest"
+		extraHeaders = map[string]string{"X-Alisten-Guest-Id": guestID}
 	}
 	track := Track{
 		Song: ProtocolSong{
@@ -145,11 +213,11 @@ func (h *handler) pickMusic(w http.ResponseWriter, r *http.Request) {
 			DurationMS: max(song.Duration, 0),
 			PictureURL: song.PictureUrl,
 		},
-		User: ProtocolUser{Name: displayName, Kind: "account"}, Likes: 0,
+		User: ProtocolUser{Name: displayName, Avatar: avatar, Kind: kind}, Likes: 0,
 	}
 	room := RoomRequest{HouseID: request.HouseID}
 	var result PickResult
-	if !h.writeRPC(w, r, "queue.enqueue", room, track, &result) {
+	if !h.writeRPCCredential(w, r, "queue.enqueue", credential, room, track, &result, extraHeaders) {
 		return
 	}
 	if request.Source == "netease" {
@@ -243,6 +311,29 @@ func (h *handler) recommendMusic(w http.ResponseWriter, r *http.Request) {
 	if !decodeRequest(w, r, &request) {
 		return
 	}
+	claims, err := h.optionalClaims(r)
+	if err != nil {
+		httpx.WriteJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "请先登录或重新登录"})
+		return
+	}
+	var subject Subject
+	var extraHeaders map[string]string
+	if claims != nil {
+		subject = Subject(claims.Subject)
+	} else if guestID := guestIDFromRequest(r); guestID != "" {
+		if !validGuestID(guestID) {
+			httpx.WriteJSON(w, http.StatusBadRequest, ErrorResponse{Error: "请求参数无效"})
+			return
+		}
+		subject = Subject("guest:" + guestID)
+		extraHeaders = map[string]string{"X-Alisten-Guest-Id": guestID}
+	}
+	if h.store != nil {
+		if _, err := h.store.VerifyRoomPassword(r.Context(), request.HouseID, subject, request.Password); err != nil {
+			writeMusicRoomError(w, err)
+			return
+		}
+	}
 	recommender := h.recommenders.room(request.HouseID)
 	recommender.mu.Lock()
 	defer recommender.mu.Unlock()
@@ -254,7 +345,7 @@ func (h *handler) recommendMusic(w http.ResponseWriter, r *http.Request) {
 		var playback struct {
 			Song *ProtocolSong `json:"song"`
 		}
-		if !h.writeRPC(w, r, "playback.get", room, struct{}{}, &playback) {
+		if !h.writeRPC(w, r, "playback.get", room, struct{}{}, &playback, extraHeaders) {
 			return
 		}
 		if playback.Song != nil && playback.Song.Source == "netease" {

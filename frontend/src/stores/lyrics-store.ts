@@ -1,6 +1,6 @@
 import type { LyricLine } from '@/types'
-import { reduceMotion } from 'nsh'
 import { isValidLrc, parseLyrics } from '@/utils/lrcParser'
+import { reduceMotion } from '@/utils/ui-settings'
 import { performanceStore } from './performance-store'
 import { Store } from './store-base'
 
@@ -86,7 +86,8 @@ class LyricsStore extends Store<LyricsState> {
       if (lyrics[mid].time <= currentTime) {
         result = mid
         left = mid + 1
-      } else {
+      }
+      else {
         right = mid - 1
       }
     }
@@ -103,7 +104,8 @@ class LyricsStore extends Store<LyricsState> {
       const parsed = parseLyrics(lrcContent)
       this.setCurrentLyrics(parsed.lyrics)
       return true
-    } catch (error) {
+    }
+    catch (error) {
       console.error('解析LRC歌词失败:', error)
       return false
     }

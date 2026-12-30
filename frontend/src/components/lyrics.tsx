@@ -1,8 +1,8 @@
-import type { ScrollRef } from 'nsh'
 import type { LyricContainer } from '@/stores/lyrics-store'
-import { batch, cleanup, computed, createAnimatedValue, Easing, effect, platform, Scroll, signal, Text, untracked, View } from 'nsh'
+import { createSignal, For, onCleanup, Show } from 'solid-js'
 import { useStore } from '@/hooks/use-store'
 import { lyricsStore } from '@/stores/lyrics-store'
+import { css } from '@/styles'
 import { compact, font, foreground, motionDuration, muted } from '@/theme'
 import { lifecycle } from '@/utils/lifecycle'
 import { EmptyState } from './ui'
@@ -10,106 +10,34 @@ import { EmptyState } from './ui'
 export function Lyrics() {
   const lyrics = useStore(lyricsStore, state => state.currentLyrics)
   const currentIndex = useStore(lyricsStore, state => state.currentLyricIndex)
-  const fromIndex = signal(currentIndex())
-  const toIndex = signal(currentIndex())
-  const progress = createAnimatedValue(1)
-  const viewportHeight = signal(0)
-  const frames = new Map<number, { text: string, height: number }>()
+  const [viewportHeight, setViewportHeight] = createSignal(0)
+  let scroller: HTMLDivElement | undefined
   let layoutRaf: number | undefined
-  let viewportWidth = 0
-  let contentWidth = 0
-  let contentHeight = 0
-  let scroller: ScrollRef | undefined
-  let initial = true
   let needsInitialAlignment = true
-  const mobile = compact
-  const styleTransitions = platform.os === 'web'
 
-  effect(() => {
-    const next = currentIndex()
-    // Web uses CSS. Native platforms play this one animation on the UI thread.
-    if (styleTransitions) {
-      toIndex.set(next)
-      return
-    }
-    const previous = untracked(toIndex)
-    if (initial) {
-      fromIndex.set(next)
-      toIndex.set(next)
-      progress.set(1)
-      initial = false
-      return
-    }
-    batch(() => {
-      fromIndex.set(previous)
-      toIndex.set(next)
-      progress.set(0)
-    })
-    const duration = lyricMotionDuration()
-    if (duration === 0) {
-      progress.set(1)
-    } else {
-      void progress.timing(1, { duration, easing: Easing.out(Easing.cubic) })
-    }
-    return () => progress.stop()
-  })
+  const rowAt = (index: number) => scroller?.querySelector<HTMLElement>(`[data-lyric-index="${index}"]`)
 
   const container: LyricContainer = {
     reset() {
-      if (layoutRaf !== undefined) {
-        cancelAnimationFrame(layoutRaf)
-        layoutRaf = undefined
-      }
-      initial = true
       needsInitialAlignment = true
-      progress.stop()
-      batch(() => {
-        fromIndex.set(-1)
-        toIndex.set(-1)
-        progress.set(1)
-      })
-      scroller?.scrollTo({ y: 0, animated: false })
+      if (scroller)
+        scroller.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior })
     },
     scrollToCenter(index, smooth) {
-      if (lifecycle() === 'background')
+      if (lifecycle() === 'background' || !scroller)
         return
-      const lines = lyrics()
-      if (!frames.size || !viewportHeight())
+      const row = rowAt(index)
+      if (!row)
         return
-      const positions = new Map<number, { top: number, height: number }>()
-      let top = viewportHeight() / 2
-      for (const [lineIndex, line] of lines.entries()) {
-        if (!line.text)
-          continue
-        const frame = frames.get(lineIndex)
-        // Only the prefix through the target is needed for its position.
-        // Later rows may still be waiting for native layout callbacks.
-        if (!frame || frame.text !== line.text)
-          return
-        positions.set(lineIndex, { top, height: frame.height })
-        top += frame.height
-        if (lineIndex >= index)
-          break
-      }
-      let before: { top: number, height: number } | undefined
-      let after: { top: number, height: number } | undefined
-      for (const [lineIndex, frame] of positions) {
-        if (lineIndex <= index)
-          before = frame
-        if (lineIndex >= index) {
-          after = frame
-          break
-        }
-      }
-      before ??= after
-      after ??= before
-      if (!before || !after)
-        return
-      const center = (before.top + before.height / 2 + after.top + after.height / 2) / 2
-      scroller?.scrollTo({ y: Math.max(0, center - viewportHeight() / 2), animated: smooth && !needsInitialAlignment })
+      const scrollerRect = scroller.getBoundingClientRect()
+      const rowRect = row.getBoundingClientRect()
+      const target = scroller.scrollTop + (rowRect.top - scrollerRect.top) - (scroller.clientHeight - row.offsetHeight) / 2
+      const behavior = smooth && !needsInitialAlignment && motionDuration(420) > 0 ? 'smooth' : 'instant'
+      scroller.scrollTo({ top: Math.max(0, target), behavior: behavior as ScrollBehavior })
       needsInitialAlignment = false
     },
   }
+
   const recenterAfterLayout = () => {
     if (layoutRaf !== undefined)
       cancelAnimationFrame(layoutRaf)
@@ -118,86 +46,52 @@ export function Lyrics() {
       container.scrollToCenter(currentIndex(), false)
     })
   }
-  cleanup(() => {
+
+  lyricsStore.registerContainer(container)
+  onCleanup(() => {
+    lyricsStore.unregisterContainer(container)
     if (layoutRaf !== undefined)
       cancelAnimationFrame(layoutRaf)
   })
-  effect(() => {
-    lyricsStore.registerContainer(container)
-    return () => lyricsStore.unregisterContainer(container)
-  })
-  effect(() => {
-    viewportHeight()
-    lifecycle()
-    // Resizing does not emit new layout events for rows whose height stayed
-    // the same. Retain those measurements and replace changed rows in onLayout.
-    const lines = lyrics()
-    for (const [index, frame] of frames) {
-      if (lines[index]?.text !== frame.text)
-        frames.delete(index)
-    }
-    recenterAfterLayout()
-  })
+
+  let observer: ResizeObserver | undefined
+  onCleanup(() => observer?.disconnect())
 
   return (
-    <View style={{ flex: 1, minHeight: 0, padding: mobile() ? 16 : 24, paddingHorizontal: mobile() ? 16 : 32 }}>
-      <If
+    <div style={css({ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, padding: compact() ? 16 : 24, paddingHorizontal: compact() ? 16 : 32 })}>
+      <Show
         when={lyrics().some(line => line.text)}
-        else={<EmptyState icon="Music2" title="暂无歌词">当前歌曲没有可用歌词，静享音乐吧。</EmptyState>}
+        fallback={<EmptyState icon="Music2" title="暂无歌词">当前歌曲没有可用歌词，静享音乐吧。</EmptyState>}
       >
-        <View style={{ flex: 1, minHeight: 0, position: 'relative' }}>
-          <Scroll
-            ref={scroller}
-            scrollbar={false}
-            onLayout={({ bounds }) => {
-              if (viewportWidth === bounds.size.width && viewportHeight() === bounds.size.height)
-                return
-              viewportWidth = bounds.size.width
-              viewportHeight.set(bounds.size.height)
-              recenterAfterLayout()
+        <div style={css({ flex: 1, minHeight: 0, position: 'relative', display: 'flex', flexDirection: 'column' })}>
+          <div
+            ref={(el) => {
+              scroller = el
+              setViewportHeight(el.clientHeight)
+              if (typeof ResizeObserver !== 'undefined') {
+                observer?.disconnect()
+                observer = new ResizeObserver(() => {
+                  setViewportHeight(el.clientHeight)
+                  recenterAfterLayout()
+                })
+                observer.observe(el)
+              }
             }}
-            style={{ flex: 1, minHeight: 0 }}
-            contentStyle={{ flexGrow: 1 }}
+            class="scroll-y no-scrollbar"
+            style={css({ flex: 1, minHeight: 0 })}
           >
-            <View
-              onLayout={({ bounds }) => {
-                if (contentWidth === bounds.size.width && contentHeight === bounds.size.height)
-                  return
-                contentWidth = bounds.size.width
-                contentHeight = bounds.size.height
-                recenterAfterLayout()
-              }}
-              style={{ flexGrow: 1, minWidth: 0 }}
-            >
-              <View style={{ height: viewportHeight() / 2 }} />
-              {/* A new text with the same height may not emit onLayout when
-                  an index-keyed native row is reused. Remount changed text so
-                  every measurement pruned on song changes is reported again. */}
-              <Each of={lyrics()} key={(line, index) => `${index}:${line.text}`}>
-                {(line, index) => (
-                  <If when={line().text}>
-                    <LyricLine
-                      text={line().text}
-                      index={index()}
-                      fromIndex={fromIndex}
-                      toIndex={toIndex}
-                      progress={progress}
-                      onLayout={(height) => {
-                        const previous = frames.get(index())
-                        if (previous?.text === line().text && previous.height === height)
-                          return
-                        frames.set(index(), { text: line().text, height })
-                        recenterAfterLayout()
-                      }}
-                    />
-                  </If>
-                )}
-              </Each>
-              <View style={{ height: viewportHeight() / 2 }} />
-            </View>
-          </Scroll>
-          <View
-            style={{
+            <div style={css({ height: viewportHeight() / 2 })} />
+            <For each={lyrics()}>
+              {(line, index) => (
+                <Show when={line.text}>
+                  <LyricLine text={line.text} index={index()} active={currentIndex() === index()} />
+                </Show>
+              )}
+            </For>
+            <div style={css({ height: viewportHeight() / 2 })} />
+          </div>
+          <div
+            style={css({
               position: 'absolute',
               top: 0,
               left: 0,
@@ -206,10 +100,10 @@ export function Lyrics() {
               backgroundImage: 'linear-gradient(to bottom, #121212, rgba(18,18,18,0))',
               pointerEvents: 'none',
               zIndex: 2,
-            }}
+            })}
           />
-          <View
-            style={{
+          <div
+            style={css({
               position: 'absolute',
               bottom: 0,
               left: 0,
@@ -218,76 +112,38 @@ export function Lyrics() {
               backgroundImage: 'linear-gradient(to top, #121212, rgba(18,18,18,0))',
               pointerEvents: 'none',
               zIndex: 2,
-            }}
+            })}
           />
-        </View>
-      </If>
-    </View>
+        </div>
+      </Show>
+    </div>
   )
 }
 
-function LyricLine(props: {
-  text: string
-  index: number
-  fromIndex: () => number
-  toIndex: () => number
-  progress: ReturnType<typeof createAnimatedValue>
-  onLayout: (height: number) => void
-}) {
-  const styleTransitions = platform.os === 'web'
-  const start = () => lyricLevel(props.text, props.index, props.fromIndex())
-  const end = () => lyricLevel(props.text, props.index, props.toIndex())
-  const scale = computed(() => styleTransitions || lyricMotionDuration() <= 160 ? levelScale(end()) : props.progress.interpolate({ inputRange: [0, 1], outputRange: [levelScale(start()), levelScale(end())] }))
-  const translateY = computed(() => styleTransitions || lyricMotionDuration() <= 160 ? levelTranslate(end()) : props.progress.interpolate({ inputRange: [0, 1], outputRange: [levelTranslate(start()), levelTranslate(end())] }))
-  const opacity = computed(() => styleTransitions ? levelOpacity(end()) : props.progress.interpolate({ inputRange: [0, 1], outputRange: [levelOpacity(start()), levelOpacity(end())] }))
-  const color = computed(() => styleTransitions || lyricMotionDuration() <= 160 ? end() === 2 ? foreground : muted : props.progress.interpolate({ inputRange: [0, 1], outputRange: [start() === 2 ? foreground : muted, end() === 2 ? foreground : muted] }))
+function LyricLine(props: { text: string, index: number, active: boolean }) {
+  const level = () => props.active ? 2 : 0
+  const duration = () => lifecycle() === 'background' ? 0 : motionDuration(420)
   return (
-    <Text
-      accessibilityState={{ selected: !!props.text && props.toIndex() === props.index }}
-      onLayout={({ bounds }) => props.onLayout(bounds.size.height)}
-      style={{
+    <div
+      data-lyric-index={props.index}
+      data-active={props.active ? 'true' : 'false'}
+      style={css({
         maxWidth: 880,
-        marginHorizontal: 'auto',
-        paddingHorizontal: 32,
+        margin: '0 auto',
+        paddingHorizontal: compact() ? 12 : 32,
         paddingVertical: 8,
         fontSize: font(14).fontSize,
-        lineHeight: (font(14).fontSize ?? 28) * 1.5,
+        lineHeight: `${font(14).fontSize ? Number.parseFloat(font(14).fontSize) * 1.5 : 42}px`,
         textAlign: 'center',
-        color: color(),
-        opacity: opacity(),
+        color: level() === 2 ? foreground : muted,
+        opacity: level() === 2 ? 1 : 0.85,
         fontWeight: '600',
+        transform: `scale(${level() === 2 ? 1.18 : 0.88})`,
         transformOrigin: 'center',
-        translate: [0, translateY()],
-        scale: scale(),
-        transitionProperty: styleTransitions ? lyricMotionDuration() <= 160 ? 'opacity' : 'transform, opacity, color' : 'none',
-        transitionDuration: styleTransitions ? lyricMotionDuration() : 0,
-        transitionTimingFunction: 'cubic-bezier(.2, .8, .2, 1)',
-      }}
+        transition: `transform ${duration()}ms cubic-bezier(.2, .8, .2, 1), opacity ${duration()}ms cubic-bezier(.2, .8, .2, 1), color ${duration()}ms cubic-bezier(.2, .8, .2, 1)`,
+      })}
     >
       {props.text}
-    </Text>
+    </div>
   )
-}
-
-function lyricMotionDuration() {
-  return lifecycle() === 'background' ? 0 : motionDuration(420)
-}
-
-function lyricLevel(text: string, index: number, current: number) {
-  if (!text)
-    return 0
-  const distance = Math.abs(current - index)
-  return distance === 0 ? 2 : distance === 1 ? 1 : 0
-}
-
-function levelScale(level: number) {
-  return level === 2 ? 1.18 : level === 1 ? 0.8 : 0.7
-}
-
-function levelTranslate(level: number) {
-  return level === 2 ? 0 : level === 1 ? 2 : 4
-}
-
-function levelOpacity(level: number) {
-  return level === 2 ? 1 : level === 1 ? 0.9 : 0.78
 }

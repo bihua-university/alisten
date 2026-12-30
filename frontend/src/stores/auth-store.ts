@@ -82,10 +82,12 @@ export class AuthStore extends Store<AuthState> {
           }
           this.accept(await parseResponse<AuthResponse>(response), responseRefreshToken(response))
           return true
-        } catch {
+        }
+        catch {
           this.setState({ ready: true })
           return false
-        } finally {
+        }
+        finally {
           refreshFlight = null
         }
       })()
@@ -100,8 +102,10 @@ export class AuthStore extends Store<AuthState> {
   }
 
   async validToken(): Promise<string> {
-    if (!accessToken || this.state.expiresAt - Date.now() < 30_000)
+    if (accessToken && this.state.expiresAt - Date.now() < 30_000)
       await this.refresh()
+    else if (!accessToken && !this.state.ready)
+      await this.initialize()
     return accessToken
   }
 
@@ -131,7 +135,8 @@ export class AuthStore extends Store<AuthState> {
         headers: refreshHeaders(),
       })
       await parseResponse(response)
-    } finally {
+    }
+    finally {
       this.clear()
     }
   }

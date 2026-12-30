@@ -5,6 +5,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
 use crate::{
@@ -28,6 +29,8 @@ pub struct RoomPolicy {
     pub description: String,
     pub visibility: Visibility,
     pub allow_guests: bool,
+    #[serde(default)]
+    pub password_hash: String,
     pub max_members: usize,
     #[serde(default)]
     pub ultimate: bool,
@@ -45,14 +48,20 @@ impl RoomPolicy {
             .iter()
             .find(|member| member.subject == subject)
             .map(|member| member.role)
-            .unwrap_or_else(|| {
-                if self.visibility == Visibility::Public && subject.starts_with("account:") {
-                    Role::Member
-                } else {
-                    Role::Guest
-                }
-            })
+            .unwrap_or(Role::Member)
     }
+
+    pub fn is_explicit_member(&self, subject: &str) -> bool {
+        subject == self.owner || self.members.iter().any(|member| member.subject == subject)
+    }
+}
+
+pub fn hash_room_password(room_id: &str, password: &str) -> String {
+    let digest = Sha256::digest(format!("{room_id}:{password}").as_bytes());
+    digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
 }
 
 struct CachedPolicy {

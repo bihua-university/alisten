@@ -8,6 +8,7 @@ use std::{
 };
 
 use serde_json::{json, Value};
+use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
 use crate::{
@@ -18,7 +19,7 @@ use crate::{
         RoomInfo, RoomSnapshot, SettingsData, SongRef, Track, User, UserKind, Visibility,
         VoteResult, CHAT_HISTORY_LIMIT,
     },
-    policy::{RoomPolicy, SharedPolicyClient},
+    policy::{hash_room_password, RoomPolicy, SharedPolicyClient},
     protocol::{event, ErrorCode, LivehouseError},
     store::StateStore,
 };
@@ -381,11 +382,7 @@ impl Room {
         session: &Session,
     ) -> Result<PickResult, LivehouseError> {
         track.user = session.user.clone();
-        track.pick_subject = if session.user.kind == UserKind::Account {
-            session.subject.clone()
-        } else {
-            String::new()
-        };
+        track.pick_subject = session.subject.clone();
         let result = PickResult {
             id: track.song.id.clone(),
             name: track.song.name.clone(),
@@ -428,16 +425,10 @@ impl Room {
         reference: SongRef,
         session: &Session,
     ) -> Result<Track, LivehouseError> {
-        if session.role == Role::Guest {
-            return Err(LivehouseError::new(
-                ErrorCode::Forbidden,
-                "游客不能删除待播音乐",
-            ));
-        }
         self.mutate(move |state, revision| {
             let index = state.queue.iter().position(|track| track.song.id == reference.id && track.song.source == reference.source)
                 .ok_or_else(|| LivehouseError::not_found("未找到要删除的音乐"))?;
-            let allowed = session.role.can_manage() || session.user.kind == UserKind::Account && state.queue[index].pick_subject == session.subject;
+            let allowed = session.role.can_manage() || (!session.subject.is_empty() && state.queue[index].pick_subject == session.subject);
             if !allowed { return Err(LivehouseError::new(ErrorCode::Forbidden, "只能删除自己点的音乐")); }
             let removed = state.queue.remove(index).expect("queue index checked");
             state.normalize_queue();
@@ -588,22 +579,11 @@ impl Room {
             state.visibility = policy.visibility;
             state.ultimate = policy.ultimate;
         }
-        let mut revoked = Vec::new();
         let mut members = self.members.write().await;
-        for (member_id, session) in members.iter_mut() {
-            let role = policy.role(&session.subject);
-            let denied = policy.visibility == Visibility::Private && role == Role::Guest
-                || session.user.kind == UserKind::Guest && !policy.allow_guests;
-            if denied {
-                revoked.push(*member_id);
-            } else {
-                session.role = role;
-            }
+        for session in members.values_mut() {
+            session.role = policy.role(&session.subject);
         }
         drop(members);
-        for member_id in revoked {
-            self.revoke(member_id, "policy_revoked");
-        }
         if old_version != policy.acl_version {
             self.broadcast(event(
                 "sync.required",
@@ -651,7 +631,6 @@ pub struct RoomManager {
     node_id: String,
     max_members: usize,
     max_connections_per_subject: usize,
-    allow_guests: bool,
     private_idle_ttl_ms: u64,
 }
 
@@ -662,7 +641,7 @@ impl RoomManager {
         node_id: String,
         max_members: usize,
         max_connections_per_subject: usize,
-        allow_guests: bool,
+        _allow_guests: bool,
         private_idle_ttl_ms: u64,
     ) -> Self {
         Self {
@@ -672,7 +651,6 @@ impl RoomManager {
             node_id,
             max_members,
             max_connections_per_subject,
-            allow_guests,
             private_idle_ttl_ms,
         }
     }
@@ -760,30 +738,42 @@ impl RoomManager {
         &self,
         room_id: &str,
         principal: Option<Principal>,
+        password: Option<&str>,
     ) -> Result<(Arc<Room>, Session), LivehouseError> {
         let policy = self.policies.get(room_id).await?;
-        let role = principal
-            .as_ref()
-            .map(|principal| policy.role(&principal.subject))
-            .unwrap_or(Role::Guest);
-        if policy.visibility == Visibility::Private && (principal.is_none() || role == Role::Guest)
-        {
-            return Err(LivehouseError::not_found("房间不存在或需要邀请"));
+        if policy.status != "active" {
+            return Err(LivehouseError::not_found("房间不存在"));
         }
-        let is_guest = principal
-            .as_ref()
-            .is_none_or(|principal| principal.kind == "guest");
-        if is_guest && (!self.allow_guests || !policy.allow_guests) {
-            return Err(LivehouseError::new(
-                ErrorCode::Forbidden,
-                "房间已关闭游客入口",
-            ));
-        }
-        let room = self.get(room_id, policy.clone()).await?;
         let principal = match principal {
-            Some(principal) => principal,
+            Some(p) => p,
             None => Principal::guest(None)?,
         };
+        let stored_member = policy.is_explicit_member(&principal.subject);
+        if let Some(pw) = password {
+            if !policy.password_hash.is_empty() {
+                if !stored_member {
+                    let hash = hash_room_password(room_id, pw);
+                    let matches: bool = hash
+                        .as_bytes()
+                        .ct_eq(policy.password_hash.as_bytes())
+                        .into();
+                    if !matches {
+                        return Err(LivehouseError::new(
+                            ErrorCode::Forbidden,
+                            if pw.is_empty() {
+                                "请输入房间密码"
+                            } else {
+                                "房间密码错误"
+                            },
+                        ));
+                    }
+                }
+            } else if policy.visibility == Visibility::Private && !stored_member {
+                return Err(LivehouseError::not_found("房间不存在或需要邀请"));
+            }
+        }
+        let role = policy.role(&principal.subject);
+        let room = self.get(room_id, policy.clone()).await?;
         let session = Session::from_principal(principal, role, policy.visibility);
         Ok((room, session))
     }
@@ -961,6 +951,7 @@ mod tests {
             description: String::new(),
             visibility: Visibility::Public,
             allow_guests: true,
+            password_hash: String::new(),
             max_members: 100,
             ultimate: true,
             owner: "account:owner".into(),
@@ -1059,7 +1050,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::RateLimited);
     }
     #[tokio::test]
-    async fn policy_refresh_revokes_guest_when_room_becomes_private() {
+    async fn policy_refresh_keeps_guest_when_room_becomes_private() {
         let (_, room) = room().await;
         let (mut events, _) = room
             .join(1, session(1, "guest:1", UserKind::Guest, Role::Guest))
@@ -1071,11 +1062,178 @@ mod tests {
         policy.acl_version = 2;
         room.apply_policy(policy).await;
         let mut revoked = false;
-        for _ in 0..3 {
-            let raw = events.recv().await.unwrap();
+        while let Ok(raw) = events.try_recv() {
             let message: Value = serde_json::from_str(&raw).unwrap();
             revoked |= message["type"] == "session.revoked" && message["data"]["memberId"] == 1;
         }
-        assert!(revoked);
+        assert!(!revoked);
+        assert_eq!(
+            room.members.read().await.get(&1).unwrap().role,
+            Role::Member
+        );
+    }
+
+    #[tokio::test]
+    async fn guest_can_remove_only_own_pick() {
+        let (_, room) = room().await;
+        let owner = session(1, "account:owner", UserKind::Account, Role::Owner);
+        let guest = session(2, "guest:abcdefgh", UserKind::Guest, Role::Member);
+        room.enqueue(track("one"), &owner).await.unwrap();
+        room.enqueue(track("two"), &owner).await.unwrap();
+        room.enqueue(track("three"), &guest).await.unwrap();
+
+        let err = room
+            .remove(
+                SongRef {
+                    id: "two".into(),
+                    source: Source::Qq,
+                },
+                &guest,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Forbidden);
+
+        assert!(room
+            .remove(
+                SongRef {
+                    id: "three".into(),
+                    source: Source::Qq,
+                },
+                &guest,
+            )
+            .await
+            .is_ok());
+        assert!(room
+            .remove(
+                SongRef {
+                    id: "two".into(),
+                    source: Source::Qq,
+                },
+                &owner,
+            )
+            .await
+            .is_ok());
+    }
+
+    #[test]
+    fn room_password_hash_is_lowercase_hex_sha256() {
+        assert_eq!(
+            hash_room_password("room", "secret"),
+            "827dee34721ee8dfc4d24207cf81bb560e92e089e404f4212d266f66bbc46083"
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticate_enforces_password_and_guest_rules() {
+        use crate::policy::PolicyClient;
+        use std::io::{Read, Write};
+        use std::sync::Mutex as StdMutex;
+
+        let shared_policy = Arc::new(StdMutex::new(policy()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_policy = shared_policy.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buffer = [0; 2048];
+                let _ = stream.read(&mut buffer);
+                let body = serde_json::to_string(&*server_policy.lock().unwrap()).unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let policies = Arc::new(PolicyClient::new(format!("http://{address}"), None, 0, 300));
+        let store = Arc::new(MemoryStore::default());
+        let manager = RoomManager::new(store, policies, "node-a".into(), 100, 4, true, 1000);
+
+        {
+            let mut p = shared_policy.lock().unwrap();
+            p.password_hash = hash_room_password("room", "secret");
+            p.members.push(PolicyMember {
+                subject: "account:member".into(),
+                role: Role::Member,
+            });
+        }
+
+        let err = manager
+            .authenticate("room", None, Some(""))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Forbidden);
+        assert_eq!(err.message, "请输入房间密码");
+
+        let err = manager
+            .authenticate("room", None, Some("wrong"))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Forbidden);
+        assert_eq!(err.message, "房间密码错误");
+
+        let (_, session) = manager
+            .authenticate("room", None, Some("secret"))
+            .await
+            .unwrap();
+        assert_eq!(session.role, Role::Member);
+        assert!(session.subject.starts_with("guest:"));
+
+        let stored = Principal::guest_with_id(Some("guest123456".into()), None).unwrap();
+        shared_policy.lock().unwrap().members.push(PolicyMember {
+            subject: stored.subject.clone(),
+            role: Role::Admin,
+        });
+        let (_, admin_session) = manager
+            .authenticate("room", Some(stored), Some(""))
+            .await
+            .unwrap();
+        assert_eq!(admin_session.role, Role::Admin);
+
+        let member_principal = Principal {
+            subject: "account:member".into(),
+            name: "Member".into(),
+            avatar: String::new(),
+            kind: "account".into(),
+            _issued_at: 0,
+        };
+        assert!(manager
+            .authenticate("room", Some(member_principal.clone()), Some("wrong"))
+            .await
+            .is_ok());
+
+        assert!(manager.authenticate("room", None, None).await.is_ok());
+
+        {
+            let mut p = shared_policy.lock().unwrap();
+            p.password_hash = String::new();
+            p.visibility = Visibility::Private;
+        }
+        let err = manager
+            .authenticate("room", None, Some(""))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert_eq!(err.message, "房间不存在或需要邀请");
+        assert!(manager.authenticate("room", None, None).await.is_ok());
+        assert!(manager
+            .authenticate("room", Some(member_principal), Some(""))
+            .await
+            .is_ok());
+
+        shared_policy.lock().unwrap().status = "closed".into();
+        let err = manager
+            .authenticate("room", None, None)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert_eq!(err.message, "房间不存在");
     }
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/bihua-university/alisten/cmd/musichub/internal/netease"
 	"github.com/bihua-university/alisten/internal/naconfig"
 	"github.com/bihua-university/alisten/internal/nacos"
 	pb "github.com/bihua-university/alisten/internal/proto/nacos"
@@ -31,6 +32,7 @@ func SetCookie(ctx context.Context, cookie string) error {
 	publishMu.Lock()
 	defer publishMu.Unlock()
 
+	cookie = netease.CleanCookie(cookie)
 	current := MusicConfig.Get()
 	current.Music.Cookie = cookie
 	MusicConfig.Update(current)

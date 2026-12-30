@@ -1,8 +1,9 @@
 import type { Song } from '@/types'
 import type { Source } from '@/types/livehouse-protocol'
-import { Text, View } from 'nsh'
+import { createSignal, For, Show } from 'solid-js'
 import { playerStore } from '@/stores/player-store'
 import { websocketStore } from '@/stores/websocket-store'
+import { css } from '@/styles'
 import { brand, compact, font, foreground, muted, surfaceHover } from '@/theme'
 import { formatTime } from '@/utils/time'
 import { SongArtwork } from './song-artwork'
@@ -16,23 +17,39 @@ export function SongRow(props: {
   compact?: boolean
 }) {
   const mobile = () => compact() || props.compact
+  const [hover, setHover] = createSignal(false)
   return (
-    <View hoverStyle={{ backgroundColor: surfaceHover }} style={{ minHeight: 68, flexDirection: 'row', alignItems: 'center', gap: mobile() ? 8 : 12, paddingHorizontal: 8, paddingVertical: 10, borderRadius: 8 }}>
-      <If when={!mobile()}>
-        <Text style={[font(-2), { width: 22, color: muted }]}>{String(props.index + 1).padStart(2, '0')}</Text>
-      </If>
+    <div
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+      style={css({
+        display: 'flex',
+        flexDirection: 'row',
+        alignItems: 'center',
+        minHeight: 68,
+        gap: mobile() ? 8 : 12,
+        paddingHorizontal: 8,
+        paddingVertical: 10,
+        borderRadius: 8,
+        backgroundColor: hover() ? surfaceHover : 'transparent',
+        transition: 'background-color 120ms ease',
+      })}
+    >
+      <Show when={!mobile()}>
+        <span style={css(font(-2), { width: 22, flexShrink: 0, color: muted })}>{String(props.index + 1).padStart(2, '0')}</span>
+      </Show>
       <SongArtwork song={props.song} />
-      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-        <Text style={[font(), { color: foreground, fontWeight: '600', numberOfLines: 1 }]}>{props.song.title}</Text>
-        <Text style={[font(-2), { color: muted, numberOfLines: 1 }]}>{`${props.song.artist}${props.song.requestedBy ? ` · ${props.song.requestedBy.name} 点播` : ''}`}</Text>
-      </View>
-      <If when={!mobile()}>
-        <Text style={[font(-2), { width: 150, maxWidth: '22%', color: muted, numberOfLines: 1 }]}>{props.song.album}</Text>
-        <Text style={[font(-2), { color: muted, fontVariant: 'tabular-nums' }]}>{formatTime(props.song.duration / 1000)}</Text>
-      </If>
-      <If
+      <div style={css({ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 })}>
+        <span class="truncate" style={css(font(), { color: foreground, fontWeight: '600' })}>{props.song.title}</span>
+        <span class="truncate" style={css(font(-2), { color: muted })}>{`${props.song.artist}${props.song.requestedBy ? ` · ${props.song.requestedBy.name} 点播` : ''}`}</span>
+      </div>
+      <Show when={!mobile()}>
+        <span class="truncate" style={css(font(-2), { width: 150, maxWidth: '22%', flexShrink: 0, color: muted })}>{props.song.album}</span>
+        <span style={css(font(-2), { flexShrink: 0, color: muted, fontVariant: 'tabular-nums' })}>{formatTime(props.song.duration / 1000)}</span>
+      </Show>
+      <Show
         when={props.queue}
-        else={(
+        fallback={(
           <AsyncIconButton
             icon="CirclePlus"
             label={`点播 ${props.song.title}`}
@@ -42,7 +59,7 @@ export function SongRow(props: {
           />
         )}
       >
-        <View style={{ flexShrink: 0, flexDirection: 'row', alignItems: 'center' }}>
+        <div style={css({ flexShrink: 0, display: 'flex', flexDirection: 'row', alignItems: 'center' })}>
           <AsyncIconButton
             icon="Heart"
             label={`赞 ${props.song.title}`}
@@ -57,9 +74,9 @@ export function SongRow(props: {
             disabled={props.disabled || !props.song.id}
             onAction={() => websocketStore.sendDeleteSong(props.song.id!, (props.song.source || 'netease') as Source)}
           />
-        </View>
-      </If>
-    </View>
+        </div>
+      </Show>
+    </div>
   )
 }
 
@@ -70,10 +87,10 @@ export function SongList(props: {
   compact?: boolean
 }) {
   return (
-    <View>
-      <Each of={props.songs} key={song => `${song.source}:${song.id || song.title}:${song.artist}`}>
-        {(song, index) => <SongRow song={song()} index={index()} queue={props.queue} disabled={props.disabled} compact={props.compact} />}
-      </Each>
-    </View>
+    <div>
+      <For each={props.songs}>
+        {(song, index) => <SongRow song={song} index={index()} queue={props.queue} disabled={props.disabled} compact={props.compact} />}
+      </For>
+    </div>
   )
 }

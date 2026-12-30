@@ -1,66 +1,81 @@
-import { Clipboard, host, platform } from 'nsh'
 import { applyWebConfig } from './config'
-import { hydrateLifecycle } from './lifecycle'
-
-let currentLocation = new URL('https://alisten.local/')
-let browserPlayback = false
 
 export async function hydrateRuntime() {
-  if (platform.os === 'web' && host.available()) {
-    const result = await host.call('app.location') as { href: string, config?: Parameters<typeof applyWebConfig>[0], mediaPlayback?: boolean }
-    if (result.config)
-      applyWebConfig(result.config)
-    browserPlayback = result.mediaPlayback === true
-    currentLocation = new URL(result.href)
-    await hydrateLifecycle()
-  }
+  applyWebConfig({
+    VITE_WS_URL: import.meta.env.VITE_WS_URL,
+    VITE_API_URL: import.meta.env.VITE_API_URL,
+    VITE_APP_NAME: import.meta.env.VITE_APP_NAME,
+  })
+  const injected = (globalThis as { __ALISTEN_CONFIG__?: Parameters<typeof applyWebConfig>[0] }).__ALISTEN_CONFIG__
+  if (injected)
+    applyWebConfig(injected)
 }
 
 export function supportsBrowserPlayback() {
-  return browserPlayback
+  return true
 }
 
 export function getLocation() {
-  return new URL(currentLocation.href)
+  return new URL(window.location.href)
 }
 
 export function setDocumentTitle(title: string) {
-  if (platform.os === 'web' && host.available())
-    void host.call('app.title', { title }).catch(error => console.warn('更新标题失败:', error))
+  document.title = title
 }
 
 export function reloadApp() {
-  if (platform.os === 'web' && host.available())
-    void host.call('app.reload')
+  window.location.reload()
 }
 
 export async function navigateApp(url: URL) {
-  if (platform.os === 'web' && host.available())
-    await host.call('app.navigate', { url: url.href })
-  else
-    currentLocation = url
+  window.location.replace(url.href)
 }
 
 export async function replaceLocation(url: URL) {
-  currentLocation = url
-  if (platform.os === 'web' && host.available())
-    await host.call('app.history', { url: url.href })
+  window.history.replaceState(null, '', url.href)
 }
 
 export async function shareRoom(title: string, url: string) {
-  if (platform.os === 'web' && host.available())
-    return await host.call('app.share', { title, text: '来和我一起听歌吧！', url }) as string
-  await Clipboard.writeText(url)
-  return 'copied'
+  if (navigator.share) {
+    await navigator.share({ title, text: '来和我一起听歌吧！', url })
+    return 'shared'
+  }
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(url)
+    return 'copied'
+  }
+  window.prompt('复制房间链接', url)
+  return 'prompted'
 }
 
 export async function downloadText(filename: string, contents: string, type: string) {
-  if (platform.os === 'web' && host.available())
-    await host.call('app.download', { filename, contents, type })
+  const blob = new Blob([contents], { type })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
-export function onHostEvent(event: string, listener: (payload: any) => void) {
-  if (!host.available())
-    return () => {}
-  return host.on(event, listener)
+export function onHostEvent(event: string, listener: (payload: any) => void): () => void {
+  switch (event) {
+    case 'app.online': {
+      const handler = () => listener({})
+      window.addEventListener('online', handler)
+      return () => window.removeEventListener('online', handler)
+    }
+    case 'app.offline': {
+      const handler = () => listener({})
+      window.addEventListener('offline', handler)
+      return () => window.removeEventListener('offline', handler)
+    }
+    case 'app.pageshow': {
+      const handler = (e: PageTransitionEvent) => listener({ persisted: e.persisted })
+      window.addEventListener('pageshow', handler)
+      return () => window.removeEventListener('pageshow', handler)
+    }
+    default:
+      return () => {}
+  }
 }

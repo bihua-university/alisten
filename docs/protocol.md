@@ -13,7 +13,7 @@ livehouse-worker 是房间运行时状态持有者。`livehouse-user` 仅提供�
 
 ## 连接与首帧认证
 
-连接地址：`ws(s)://<gateway>/ws?roomId=<encoded-id>[&env=canary]`。URL 不包含密码或 access token；旧客户端携带 `password`/`housePwd` 会在升级前收到 400。
+连接地址：`ws(s)://<gateway>/ws?roomId=<encoded-id>[&env=canary]`。URL 不携带 access token（携带 `password`/`housePwd` 查询参数会被忽略，不报错）；密码在首帧 JSON 中提交。
 
 升级后 5 秒内必须发送不超过 16 KiB 的 `session.authenticate`，认证前发送业务请求会失败，且不会收到房间快照：
 
@@ -24,14 +24,16 @@ livehouse-worker 是房间运行时状态持有者。`livehouse-user` 仅提供�
   "type": "session.authenticate",
   "requestId": "auth-1",
   "data": {
-    "accessToken": "可选；私有房间必填",
+    "accessToken": "可选；已登录账号的 Bearer token",
     "displayName": "游客昵称，可选",
+    "guestId": "游客稳定标识（8-64 位字母/数字/-/_），可选；不传则随机生成",
+    "password": "房间密码（房间设置了密码且非成员时必填）",
     "clientTimeMs": 1730000000000
   }
 }
 ```
 
-worker 使用内存 + Redis 二级 JWKS 缓存（有效期 7 天）验证 Ed25519 `EdDSA` token，并加载/刷新 `RoomPolicy`。公开房间允许游客（仍受全局和房间游客开关约束），游客入口限制为 10 次/分钟/IP，认证失败限制为 20 次/分钟/IP；私有房间只允许 active 账号成员，游客和非成员统一 `NOT_FOUND`。
+worker 使用内存 + Redis 二级 JWKS 缓存（有效期 7 天）验证 Ed25519 `EdDSA` token（登录可选），并加载/刷新 `RoomPolicy`（含 `passwordHash`）。游客身份 subject 为 `guest:<guestId>`，昵称取 `displayName`（或服务端默认 `游客(xxxxxxxx)`），登录后也可直接传 `accessToken`。房间设置密码时：非 `room_members` 成员必须提供正确 `password`，否则返回 `FORBIDDEN`（`"请输入房间密码"` 或 `"房间密码错误"`）；`room_members` 成员（含通过房间码加入的游客）与房主/管理员免密。未设密码的公开房间所有人可进；未设密码的私有房间仅 `room_members` 成员可进（否则 `NOT_FOUND`）。WS 游客进入限制为 30 次/分钟/IP，认证失败限制为 20 次/分钟/IP。
 
 成功后先返回认证响应，再发送 `room.snapshot`：
 
@@ -51,7 +53,7 @@ worker 使用内存 + Redis 二级 JWKS 缓存（有效期 7 天）验证 Ed2551
 }
 ```
 
-公开房间会话为 6 小时，私有房间为 1 小时。token 刷新后可发送 `session.reauthenticate`，data 与首帧相同；重新认证会再次检查策略，且不能更换 subject。成员移除、房间转私有或会话到期时发送 `session.revoked` 并关闭对应连接。房间删除发送 `room.closed`。
+公开房间会话为 6 小时，私有房间为 1 小时。token 刷新后可发送 `session.reauthenticate`，data 与首帧相同（含 `password`/`guestId`）；重新认证会再次检查策略与密码，且不能更换 subject。会话到期时发送 `session.revoked` 并关闭对应连接。房间删除发送 `room.closed`。
 
 ## 信封
 
@@ -102,9 +104,9 @@ worker 使用内存 + Redis 二级 JWKS 缓存（有效期 7 天）验证 Ed2551
 | `settings.set` | `{ playMode? }` | 完整设置；仅 owner/admin 可修改 |
 | `members.get` | `{}` | `{ users, onlineCount }` |
 
-点歌使用 `POST /api/music/pick`，不存在 WebSocket `queue.enqueue`。账号通过 `Authorization` 鉴权，游客只传 `displayName`。歌曲从开始完整播放到结束，不提供暂停、恢复或 seek。聊天为 1–500 字符，昵称最长 80 字符，普通房间待播队列最多 10 首。
+点歌使用 `POST /api/music/pick`（推荐 `POST /api/music/recommend`），WebSocket `queue.enqueue` 不对成员开放。点歌/推荐登录可选：账号通过可选 `Authorization` 识别，游客通过 `X-Guest-Id` 请求头（或 `guestId`）识别；游客昵称由 `userName` 或服务端 `guest_profiles` 存储。房间设置密码时必须携带正确的 `password`（`room_members` 成员免密），否则返回 HTTP 403 `"请输入房间密码"` 或 `"房间密码错误"`。歌曲从开始完整播放到结束，不提供暂停、恢复或 seek。聊天为 1–500 字符，昵称最长 80 字符，普通房间待播队列最多 10 首。
 
-owner/admin 可修改队列设置和删除任意待播歌曲；账号可删除自己点的歌；游客不能删歌。投票按 subject 去重，`system`/API key 不计入资格，阈值为 `ceil(eligible/3)` 且最少 1。
+owner/admin 可修改队列设置和删除任意待播歌曲；所有进入房间的成员（含游客，role 至少为 `member`）都可删除 `pick_subject` 等于自身 subject 的自己点的歌。投票按 subject 去重，`system`/API key 不计入资格，阈值为 `ceil(eligible/3)` 且最少 1。
 
 ## 快照、版本与广播
 
@@ -121,7 +123,7 @@ owner/admin 可修改队列设置和删除任意待播歌曲；账号可删除�
 }
 ```
 
-`RoomInfo` 使用 `visibility`，不再有 `needPwd`。`UserSnapshot` 使用 `name/avatar/kind/memberId`，不再下发 `emailHash`。在线人数按不同 principal 计算，展示成员按 subject 去重。
+`RoomInfo` 使用 `visibility`，不再有 `needPwd`；房间 HTTP 接口额外返回 `hasPassword`（哈希经内部策略接口下发 worker，不对外返回）。`UserSnapshot` 使用 `name/avatar/kind/memberId`，不再下发 `emailHash`。在线人数按不同 principal 计算，展示成员按 subject 去重。
 
 | event | data |
 | --- | --- |

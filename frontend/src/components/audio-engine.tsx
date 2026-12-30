@@ -1,6 +1,5 @@
-import type { VideoRef } from 'nsh'
 import type { AudioPlayer } from '@/stores/player-store'
-import { cleanup, effect, host, platform, Video } from 'nsh'
+import { createTrackedEffect, onCleanup } from 'solid-js'
 import { useStore } from '@/hooks/use-store'
 import { historyStore } from '@/stores/history-store'
 import { mediaSessionStore } from '@/stores/media-session-store'
@@ -8,37 +7,59 @@ import { notificationStore } from '@/stores/notification-store'
 import { playerStore } from '@/stores/player-store'
 import { userSettingsStore } from '@/stores/user-settings-store'
 import { websocketStore } from '@/stores/websocket-store'
-import { bindAndroidPlayback } from '@/utils/android-playback'
 import { getAppConfig, validateConfig } from '@/utils/config'
 import { getEnvironment } from '@/utils/environment'
-import { setDocumentTitle, supportsBrowserPlayback } from '@/utils/runtime'
+import { lifecycle } from '@/utils/lifecycle'
+import { setDocumentTitle } from '@/utils/runtime'
 
 export function AudioEngine() {
   const audioUrl = useStore(playerStore, state => state.audioUrl)
   const isPlaying = useStore(playerStore, state => state.isPlaying)
   const muted = useStore(playerStore, state => state.isMuted)
   const volume = useStore(playerStore, state => state.outputVolume)
-  let video: VideoRef | undefined
+  let audio: HTMLAudioElement | undefined
 
-  effect(() => {
-    const releaseAndroidPlayback = bindAndroidPlayback()
-    const config = getAppConfig()
-    const errors = validateConfig(config)
-    if (errors.length)
-      console.warn('配置错误:', errors)
-    playerStore.setAudioPlayer({
-      seek: seconds => video?.seek(seconds),
-      play: supportsBrowserPlayback()
-        ? source => host.call('media.play', { source }) as ReturnType<NonNullable<AudioPlayer['play']>>
-        : undefined,
-    })
-    let lastSong: typeof playerStore.state.currentSong | undefined
-    let lastStartedAtMs = 0
-    let lastHistoryKey = ''
-    const onPlayer = () => {
-      const song = playerStore.state.currentSong
-      if (song === lastSong)
-        return
+  const playSource: NonNullable<AudioPlayer['play']> = async (source) => {
+    const element = audio
+    if (!element || !source)
+      return { status: 'aborted' as const }
+    const expected = new URL(source, window.location.href).href
+    if (!element.src || element.src !== expected)
+      return { status: 'aborted' as const }
+    try {
+      await element.play()
+      return element.isConnected && element.src === expected
+        ? { status: 'playing' as const }
+        : { status: 'aborted' as const }
+    }
+    catch (error) {
+      if (!element.isConnected || element.src !== expected || (error instanceof DOMException && error.name === 'AbortError'))
+        return { status: 'aborted' as const }
+      return {
+        status: error instanceof DOMException && error.name === 'NotAllowedError' ? 'blocked' as const : 'error' as const,
+        message: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
+  const config = getAppConfig()
+  const errors = validateConfig(config)
+  if (errors.length)
+    console.warn('配置错误:', errors)
+  playerStore.setAudioPlayer({
+    seek: (seconds) => {
+      if (audio)
+        audio.currentTime = seconds
+    },
+    play: playSource,
+  })
+
+  let lastSong: typeof playerStore.state.currentSong | undefined
+  let lastStartedAtMs = 0
+  let lastHistoryKey = ''
+  const onPlayer = () => {
+    const song = playerStore.state.currentSong
+    if (song !== lastSong || playerStore.state.startedAtMs !== lastStartedAtMs) {
       const changedUrl = song?.url !== lastSong?.url
       const changedStart = playerStore.state.startedAtMs !== lastStartedAtMs
       lastSong = song
@@ -53,84 +74,130 @@ export function AudioEngine() {
           historyStore.addToPlayHistory(song)
           lastHistoryKey = key
         }
-      } else {
+      }
+      else {
         lastHistoryKey = ''
       }
-      setDocumentTitle(song ? `${song.title} - ${song.artist} | ${config.app.name}` : config.app.name)
-      if (getEnvironment() === 'canary')
-        setDocumentTitle(`${song ? `${song.title} - ${song.artist} | ` : ''}${config.app.name} · Canary`)
     }
-    let lastStatus = websocketStore.state.connectionStatus
-    let outageNotified = false
-    const onConnection = () => {
-      const status = websocketStore.state.connectionStatus
-      if (status === lastStatus)
-        return
-      lastStatus = status
-      if (status === 'connected') {
-        outageNotified = false
-        notificationStore.connectionSuccess()
-        void userSettingsStore.syncUserSettings()
-      } else if ((status === 'error' || status === 'reconnecting') && !outageNotified) {
-        outageNotified = true
-        notificationStore.connectionError('连接中断，正在自动重连')
-      }
+    const baseTitle = song ? `${song.title} - ${song.artist} | ${config.app.name}` : config.app.name
+    setDocumentTitle(getEnvironment() === 'canary' ? `${baseTitle} · Canary` : baseTitle)
+  }
+
+  let lastStatus = websocketStore.state.connectionStatus
+  let outageNotified = false
+  const onConnection = () => {
+    const status = websocketStore.state.connectionStatus
+    if (status === lastStatus)
+      return
+    lastStatus = status
+    if (status === 'connected') {
+      outageNotified = false
+      notificationStore.connectionSuccess()
+      void userSettingsStore.syncUserSettings()
     }
-    playerStore.addEventListener('change', onPlayer)
-    onPlayer()
-    websocketStore.addEventListener('change', onConnection)
-    mediaSessionStore.setupActionHandlers({
-      play: () => {
-        void playerStore.requestMusicSync()
-      },
-      pause: () => playerStore.setState({ isPlaying: false }),
-      nexttrack: () => {
-        void playerStore.skipSong()
-      },
-      seekbackward: null,
-      seekforward: null,
-      stop: null,
-      previoustrack: null,
-    })
-    cleanup(() => {
-      releaseAndroidPlayback()
-      playerStore.removeEventListener('change', onPlayer)
-      websocketStore.removeEventListener('change', onConnection)
+    else if ((status === 'error' || status === 'reconnecting') && !outageNotified) {
+      outageNotified = true
+      notificationStore.connectionError('连接中断，正在自动重连')
+    }
+  }
+
+  playerStore.addEventListener('change', onPlayer)
+  onPlayer()
+  websocketStore.addEventListener('change', onConnection)
+  mediaSessionStore.setupActionHandlers({
+    play: () => {
+      void playerStore.requestMusicSync()
+    },
+    pause: () => {
+      audio?.pause()
       playerStore.setState({ isPlaying: false })
-      playerStore.setAudioPlayer(null)
-      websocketStore.disconnect()
-      mediaSessionStore.clearSession()
+    },
+    nexttrack: () => {
+      void playerStore.skipSong()
+    },
+    seekbackward: null,
+    seekforward: null,
+    stop: null,
+    previoustrack: null,
+  })
+
+  createTrackedEffect(() => {
+    const element = audio
+    if (!element)
+      return
+    element.muted = muted()
+    element.volume = Math.max(0, Math.min(1, volume()))
+  })
+
+  createTrackedEffect(() => {
+    const element = audio
+    if (!element)
+      return
+    if (!isPlaying() && !element.paused)
+      element.pause()
+  })
+
+  if ('mediaSession' in navigator) {
+    createTrackedEffect(() => {
+      navigator.mediaSession.playbackState = isPlaying() ? 'playing' : 'paused'
     })
+  }
+
+  const progressTimer = window.setInterval(() => {
+    const element = audio
+    if (!element || element.paused || element.ended || lifecycle() === 'background')
+      return
+    playerStore.onAudioTimeUpdate(element.currentTime)
+  }, 100)
+
+  onCleanup(() => {
+    clearInterval(progressTimer)
+    playerStore.removeEventListener('change', onPlayer)
+    websocketStore.removeEventListener('change', onConnection)
+    playerStore.setState({ isPlaying: false })
+    playerStore.setAudioPlayer(null)
+    websocketStore.disconnect()
+    mediaSessionStore.clearSession()
   })
 
   return (
-    <Each of={audioUrl() ? [audioUrl()] : []} key={source => source}>
-      {source => (
-        <Video
-          testID="alisten-audio"
-          ref={video}
-          src={source()}
-          paused={!isPlaying()}
-          muted={muted()}
-          volume={volume()}
-          audioSession={platform.os === 'android' ? 'mixWithOthers' : 'playback'}
-          progressUpdateInterval={100}
-          style={{ width: 1, height: 1, opacity: 0, pointerEvents: 'none' }}
-          onLoad={({ duration }) => {
-            void playerStore.onAudioLoad(source(), duration)
-          }}
-          onProgress={({ currentTime }) => {
-            if (source() === playerStore.state.audioUrl && playerStore.state.isPlaying)
-              playerStore.onAudioTimeUpdate(currentTime)
-          }}
-          onBuffer={({ isBuffering }) => playerStore.setState({ isBuffering })}
-          onError={error => playerStore.onAudioError(error)}
-          onEnd={() => {
-            playerStore.setState({ isPlaying: false, isBuffering: false })
-            playerStore.stopProgressUpdate()
-          }}
-        />
-      )}
-    </Each>
+    <audio
+      data-testid="alisten-audio"
+      ref={(el) => {
+        audio = el
+      }}
+      preload="auto"
+      src={audioUrl() || undefined}
+      style="display:none"
+      onLoadedMetadata={() => {
+        const source = audioUrl()
+        if (source && audio)
+          void playerStore.onAudioLoad(source, audio.duration)
+      }}
+      onCanPlay={() => {
+        if (audio)
+          playerStore.setState({ isBuffering: false })
+      }}
+      onTimeUpdate={() => {
+        if (audio && playerStore.state.isPlaying)
+          playerStore.onAudioTimeUpdate(audio.currentTime)
+      }}
+      onWaiting={() => playerStore.setState({ isBuffering: true })}
+      onPlaying={() => playerStore.setState({ isBuffering: false, isPlaying: true })}
+      onPause={() => {
+        if (audio && !audio.ended && audioUrl())
+          playerStore.setState({ isPlaying: false })
+      }}
+      onError={() => {
+        if (audio?.error && audio.error.code === MediaError.MEDIA_ERR_ABORTED)
+          return
+        if (audioUrl())
+          playerStore.onAudioError({ message: audio?.error?.message || '音频加载失败' })
+      }}
+      onEnded={() => {
+        playerStore.setState({ isPlaying: false, isBuffering: false })
+        playerStore.stopProgressUpdate()
+      }}
+    />
   )
 }

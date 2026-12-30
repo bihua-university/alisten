@@ -19,7 +19,8 @@ function getStorageItem<T>(key: string, defaultValue: T): T {
   try {
     const item = localStorage.getItem(key)
     return item ? JSON.parse(item) : defaultValue
-  } catch {
+  }
+  catch {
     return defaultValue
   }
 }
@@ -51,7 +52,8 @@ function loadSearchHistory(): SearchHistoryItem[] {
   if (JSON.stringify(history) !== JSON.stringify(saved)) {
     try {
       setStorageItem('alisten_search_history', history)
-    } catch (error) {
+    }
+    catch (error) {
       console.warn('整理搜索历史失败:', error)
     }
   }
@@ -163,7 +165,8 @@ class HistoryStore extends Store<HistoryState> {
         .filter((item: any) => item && typeof item.query === 'string' && typeof item.platform === 'string'
           && typeof item.searchMode === 'string' && typeof item.timestamp === 'number')
         .slice(0, this.state.maxSearchHistoryCount)
-    } catch (error) {
+    }
+    catch (error) {
       console.warn('搜索记录验证失败:', error)
       return []
     }

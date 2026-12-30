@@ -10,13 +10,13 @@ import type {
   StoreEventDataMap,
   StoreEventType,
 } from '@/types/livehouse-protocol'
-import { effect } from 'nsh'
+import { createTrackedEffect } from 'solid-js'
 import { pickMusic } from '@/utils/api'
 import { getAppConfig } from '@/utils/config'
 import { applyEnvironment } from '@/utils/environment'
+import { currentGuestName, getGuestId } from '@/utils/guest'
 import { lifecycle } from '@/utils/lifecycle'
 import { onHostEvent } from '@/utils/runtime'
-import { localStorage } from '@/utils/storage'
 import { authStore } from './auth-store'
 import { notificationStore } from './notification-store'
 import { roomStore } from './room-store'
@@ -150,10 +150,12 @@ class WebSocketStore extends Store<WebSocketState> {
           this.handleConnectionLoss(ws)
         else
           this.restartConnection('后台连接失效')
-      } else {
+      }
+      else {
         void this.sendHeartbeat()
       }
-    } else if (Date.now() >= this.reconnectAt) {
+    }
+    else if (Date.now() >= this.reconnectAt) {
       this.connect()
     }
   }
@@ -230,13 +232,14 @@ class WebSocketStore extends Store<WebSocketState> {
     }
   }
 
-  private handleMessage(event: WebSocketMessageEvent) {
+  private handleMessage(event: MessageEvent) {
     let message: any
     try {
       if (!event.data || typeof event.data !== 'string')
         return
       message = JSON.parse(event.data)
-    } catch {
+    }
+    catch {
       console.warn('收到非 JSON 消息:', event.data)
       return
     }
@@ -303,7 +306,8 @@ class WebSocketStore extends Store<WebSocketState> {
     if (ws.readyState !== WebSocket.CLOSED) {
       try {
         ws.close()
-      } catch (error) {
+      }
+      catch (error) {
         console.warn('关闭失效连接失败:', error)
       }
     }
@@ -344,16 +348,18 @@ class WebSocketStore extends Store<WebSocketState> {
         this.handleConnectionLoss(ws)
       }
 
-      ws.onerror = (error) => {
+      ws.onerror = (error: Event) => {
         if (this.state.ws !== ws)
           return
-        console.error('WebSocket 连接错误:', error.message || '连接失败（运行时未提供详情）')
-        this.setState({ connectionError: error.message || '连接失败' })
+        const detail = error instanceof ErrorEvent && error.message ? error.message : '连接失败（运行时未提供详情）'
+        console.error('WebSocket 连接错误:', detail)
+        this.setState({ connectionError: detail })
         this.handleConnectionLoss(ws)
       }
 
       this.setState({ ws })
-    } catch (error) {
+    }
+    catch (error) {
       console.error('创建 WebSocket 连接失败:', error)
       this.setState({ connectionStatus: 'error', isConnecting: false, connectionError: error instanceof Error ? error.message : String(error) })
       if (!manuallyClosed)
@@ -365,17 +371,14 @@ class WebSocketStore extends Store<WebSocketState> {
     const clientTimeMs = Date.now()
     try {
       const accessToken = await authStore.validToken()
-      let displayName = ''
-      if (!accessToken) {
-        try {
-          displayName = JSON.parse(localStorage.getItem('alisten_nickname') || '""')
-        } catch {
-          displayName = ''
-        }
-      }
+      const displayName = accessToken ? '' : currentGuestName()
+      const guestId = getGuestId()
+      const password = roomStore.state.password || ''
       const session = await this.request('session.authenticate', {
         ...(accessToken ? { accessToken } : {}),
         ...(displayName ? { displayName } : {}),
+        guestId,
+        ...(password ? { password } : {}),
         clientTimeMs,
       }, 10_000)
       if (this.state.ws !== ws || manuallyClosed)
@@ -383,7 +386,8 @@ class WebSocketStore extends Store<WebSocketState> {
       this.recordClockSample(clientTimeMs, Date.now(), session.serverTimeMs)
       this.setState({ connectionStatus: 'connected', isConnecting: false, reconnectAttempts: 0 })
       this.startHeartbeat()
-    } catch (reason) {
+    }
+    catch (reason) {
       if (this.state.ws !== ws)
         return
       const error = reason instanceof RequestError ? reason : new RequestError('CLIENT_ERROR', '房间认证失败')
@@ -399,7 +403,12 @@ class WebSocketStore extends Store<WebSocketState> {
     const accessToken = await authStore.validToken()
     if (!accessToken || this.state.connectionStatus !== 'connected')
       return
-    await this.request('session.reauthenticate', { accessToken, clientTimeMs: Date.now() })
+    await this.request('session.reauthenticate', {
+      accessToken,
+      password: roomStore.state.password || '',
+      guestId: getGuestId(),
+      clientTimeMs: Date.now(),
+    })
   }
 
   /** Initial joins stay pending until the first-frame authentication succeeds. */
@@ -426,7 +435,8 @@ class WebSocketStore extends Store<WebSocketState> {
       try {
         this.connect()
         onChange()
-      } catch (error) {
+      }
+      catch (error) {
         finish(error instanceof Error ? error : new Error(String(error)))
       }
     })
@@ -488,7 +498,8 @@ class WebSocketStore extends Store<WebSocketState> {
       const res = await this.request('clock.ping', { clientTimeMs: c0 }, HEARTBEAT_TIMEOUT)
       this.recordClockSample(c0, Date.now(), res.serverTimeMs)
       this.emit('queue.verify', res.queueChecksum)
-    } catch {
+    }
+    catch {
       // 心跳失败仅清理 pending，不触发重连
     }
   }
@@ -521,7 +532,8 @@ class WebSocketStore extends Store<WebSocketState> {
       ws.onerror = null
       try {
         ws.close(1000, reason)
-      } catch (error) {
+      }
+      catch (error) {
         console.warn('关闭旧连接失败:', error)
       }
     }
@@ -584,16 +596,12 @@ class WebSocketStore extends Store<WebSocketState> {
     if (lifecycleBound)
       return
     lifecycleBound = true
-    effect(() => {
+    createTrackedEffect(() => {
       if (lifecycle() !== 'background')
         this.handleVisibilityChange()
     })
     onHostEvent('app.online', this.handleOnline)
-    onHostEvent('app.network.changed', () => {
-      if (!manuallyClosed)
-        this.restartConnection('Android 默认网络恢复或切换')
-    })
-    onHostEvent('app.connection.tick', this.backgroundTick)
+    window.setInterval(this.backgroundTick, 30_000)
     onHostEvent('app.pageshow', this.handlePageShow)
   }
 
@@ -619,7 +627,8 @@ class WebSocketStore extends Store<WebSocketState> {
       ws.onerror = null
       try {
         ws.close(1000, '用户主动断开连接')
-      } catch (error) {
+      }
+      catch (error) {
         console.warn('关闭连接失败:', error)
       }
     }
@@ -655,7 +664,8 @@ class WebSocketStore extends Store<WebSocketState> {
       pendingRequests.set(requestId, { type, resolve, reject, timeoutTimer })
       try {
         ws.send(JSON.stringify({ version: 2, kind: 'request', type, requestId, data }))
-      } catch (error) {
+      }
+      catch (error) {
         pendingRequests.delete(requestId)
         clearTimeout(timeoutTimer)
         reject(new RequestError('CLIENT_ERROR', `消息写入失败: ${error}`))
@@ -682,7 +692,8 @@ class WebSocketStore extends Store<WebSocketState> {
   private async sendChat(content: string) {
     try {
       await this.request('chat.send', { content })
-    } catch (error) {
+    }
+    catch (error) {
       notificationStore.error((error as RequestError).message)
     }
   }
@@ -703,7 +714,8 @@ class WebSocketStore extends Store<WebSocketState> {
     try {
       const res = await pickMusic({ source, id, name } as PickRequest)
       notificationStore.success(`已发送点歌请求: ${res.name}`)
-    } catch (error) {
+    }
+    catch (error) {
       notificationStore.error((error as RequestError).message)
     }
   }
@@ -712,7 +724,8 @@ class WebSocketStore extends Store<WebSocketState> {
     try {
       await this.request('queue.like', { id, source })
       notificationStore.success('已点赞歌曲')
-    } catch (error) {
+    }
+    catch (error) {
       notificationStore.error((error as RequestError).message)
     }
   }
@@ -721,7 +734,8 @@ class WebSocketStore extends Store<WebSocketState> {
     try {
       await this.request('queue.remove', { id, source })
       notificationStore.success('已移除歌曲')
-    } catch (error) {
+    }
+    catch (error) {
       notificationStore.error((error as RequestError).message)
     }
   }

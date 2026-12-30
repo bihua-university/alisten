@@ -36,6 +36,8 @@ export interface RoomInfo {
   createTime?: number
   role?: 'owner' | 'admin' | 'member' | 'guest'
   canEnter?: boolean
+  hasPassword?: boolean
+  password?: string
 }
 
 export interface LyricLine {

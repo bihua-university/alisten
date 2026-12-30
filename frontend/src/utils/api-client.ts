@@ -1,5 +1,6 @@
 import { getAppConfig } from './config'
 import { applyEnvironment, environmentStorageKey } from './environment'
+import { getGuestId } from './guest'
 import { localStorage } from './storage'
 
 /**
@@ -49,22 +50,29 @@ export function refreshHeaders(): HeadersInit {
   return token ? { [REFRESH_HEADER]: token } : {}
 }
 
-/** Unauthenticated request helper. */
+function needsGuestHeader(path: string): boolean {
+  return path.startsWith('/api/house') || path.startsWith('/api/music')
+}
+
+/** Unauthenticated request helper (no custom guest header to keep account CORS preflights simple). */
 export async function publicFetch(path: string, init: RequestInit = {}): Promise<Response> {
   return await fetch(apiURL(path), init)
 }
 
 /**
- * Authenticated request helper: attaches the access token, retries once after a
- * successful refresh on 401, and never places tokens in URLs.
+ * Authenticated request helper: attaches the access token, plus guest id only
+ * on house/music APIs (account endpoints keep their own CORS header allowlist).
+ * Retries once after a successful refresh on 401, and never places tokens in URLs.
  */
 export async function authFetch(path: string, init: RequestInit = {}, retry = true): Promise<Response> {
   const token = await bridge?.validToken() ?? ''
   const headers = new Headers(init.headers)
+  if (needsGuestHeader(path))
+    headers.set('X-Guest-Id', getGuestId())
   if (token)
     headers.set('Authorization', `Bearer ${token}`)
   const response = await fetch(apiURL(path), { ...init, headers, credentials: 'include' })
-  if (response.status === 401 && retry && bridge && await bridge.refresh())
+  if (response.status === 401 && retry && bridge && (readRefreshToken() || token) && await bridge.refresh())
     return authFetch(path, init, false)
   return response
 }

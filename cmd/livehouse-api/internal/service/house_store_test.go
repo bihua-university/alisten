@@ -22,7 +22,7 @@ func testStore(t *testing.T) *Store {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.pool.Exec(context.Background(), "TRUNCATE rooms, room_audit RESTART IDENTITY CASCADE"); err != nil {
+	if _, err := store.pool.Exec(context.Background(), "TRUNCATE rooms, room_audit, guest_profiles RESTART IDENTITY CASCADE"); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(store.Close)
@@ -139,7 +139,7 @@ func TestRolePermissionsAndVisibility(t *testing.T) {
 	}
 	visibility := Private
 	updated, err := store.UpdateRoom(ctx, room.ID, owner, RoomPatch{Visibility: &visibility})
-	if err != nil || updated.AllowGuests || updated.ACLVersion != 3 {
+	if err != nil || !updated.AllowGuests || updated.ACLVersion != 3 {
 		t.Fatalf("private update: %v %#v", err, updated)
 	}
 	if err := store.Transfer(ctx, room.ID, owner, admin); err != nil {
@@ -153,5 +153,82 @@ func TestRolePermissionsAndVisibility(t *testing.T) {
 	}
 	if _, err := store.GetRoom(ctx, room.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted room visible: %v", err)
+	}
+}
+
+func TestGuestRoomPasswordAndProfile(t *testing.T) {
+	ctx := context.Background()
+	store := testStore(t)
+	guestOwner := Subject("guest:owner123456")
+	room, err := store.CreateRoom(ctx, guestOwner, CreateRoomInput{Name: "guest private", Visibility: Private, Password: "secret", OwnerName: "  房主  "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !room.HasPassword || room.PasswordHash != hashRoomPassword(room.ID, "secret") || !room.AllowGuests {
+		t.Fatalf("room password fields: %#v", room)
+	}
+	if _, err := store.VerifyRoomPassword(ctx, room.ID, "", ""); !errors.Is(err, ErrPasswordRequired) {
+		t.Fatalf("expected password required, got %v", err)
+	}
+	if _, err := store.VerifyRoomPassword(ctx, room.ID, Subject("guest:stranger99"), "wrong"); !errors.Is(err, ErrPasswordWrong) {
+		t.Fatalf("expected password wrong, got %v", err)
+	}
+	if _, err := store.VerifyRoomPassword(ctx, room.ID, "", "secret"); err != nil {
+		t.Fatalf("correct password rejected: %v", err)
+	}
+	if _, err := store.VerifyRoomPassword(ctx, room.ID, guestOwner, ""); err != nil {
+		t.Fatalf("owner should bypass password: %v", err)
+	}
+	if _, err := store.VerifyRoomPassword(ctx, room.ID, "", ""); !errors.Is(err, ErrPasswordRequired) {
+		t.Fatalf("non-member guest must not bypass password: %v", err)
+	}
+
+	otherGuest := Subject("guest:member12345")
+	if err := store.SetMemberRole(ctx, room.ID, guestOwner, otherGuest, RoleMember); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.VerifyRoomPassword(ctx, room.ID, otherGuest, ""); err != nil {
+		t.Fatalf("explicit member should bypass password: %v", err)
+	}
+
+	if err := store.UpsertGuestProfile(ctx, otherGuest, "  成员  ", "https://img.test/1.png"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertGuestProfile(ctx, otherGuest, "新名字", ""); err != nil {
+		t.Fatal(err)
+	}
+	name, avatar, err := store.GuestProfile(ctx, otherGuest)
+	if err != nil || name != "新名字" || avatar != "https://img.test/1.png" {
+		t.Fatalf("guest profile upsert: %q %q %v", name, avatar, err)
+	}
+	if name, _, err := store.GuestProfile(ctx, Subject("guest:missing123")); err != nil || name != "" {
+		t.Fatalf("missing guest profile: %q %v", name, err)
+	}
+	if err := store.UpsertGuestProfile(ctx, otherGuest, "", ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("empty guest name accepted: %v", err)
+	}
+
+	members, err := store.ListMembers(ctx, room.ID)
+	if err != nil || len(members) != 2 {
+		t.Fatalf("list members: %v %#v", err, members)
+	}
+	foundMember := false
+	for _, member := range members {
+		if member.Subject == string(otherGuest) && member.Name == "新名字" && member.Avatar == "https://img.test/1.png" {
+			foundMember = true
+		}
+	}
+	if !foundMember {
+		t.Fatalf("guest profile missing from members: %#v", members)
+	}
+
+	cleared := ""
+	room, err = store.UpdateRoom(ctx, room.ID, guestOwner, RoomPatch{Password: &cleared})
+	if err != nil || room.HasPassword || room.PasswordHash != "" {
+		t.Fatalf("clear password: %v %#v", err, room)
+	}
+	policy, err := store.Policy(ctx, room.ID)
+	if err != nil || policy.PasswordHash != "" || len(policy.Members) != 2 {
+		t.Fatalf("policy after clearing password: %v %#v", err, policy)
 	}
 }

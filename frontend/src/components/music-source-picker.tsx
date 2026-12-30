@@ -1,5 +1,5 @@
 import type { MusicSearchSelection } from '@/types'
-import { View } from 'nsh'
+import { css } from '@/styles'
 import { SelectField } from './select-field'
 
 type MusicSource = MusicSearchSelection['source']
@@ -10,8 +10,8 @@ const sources = [
 
 export function MusicSourcePicker(props: { value: MusicSource, onChange: (source: MusicSource) => void }) {
   return (
-    <View style={{ alignSelf: 'flex-end', maxWidth: '100%' }}>
+    <div style={css({ alignSelf: 'flex-end', maxWidth: '100%' })}>
       <SelectField label="选择音乐源" value={props.value} items={sources} onChange={value => props.onChange(value as MusicSource)} style={{ borderRadius: 999, backgroundColor: 'transparent' }} />
-    </View>
+    </div>
   )
 }

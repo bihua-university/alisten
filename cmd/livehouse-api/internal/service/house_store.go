@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -30,7 +31,7 @@ var schema = []string{
   visibility TEXT NOT NULL CHECK(visibility IN ('public','private')),
   owner_subject TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','deleted')),
-  allow_guests BOOLEAN NOT NULL DEFAULT TRUE CHECK(visibility = 'public' OR allow_guests = FALSE),
+  allow_guests BOOLEAN NOT NULL DEFAULT TRUE,
   invite_policy TEXT NOT NULL DEFAULT 'owner_admin' CHECK(invite_policy IN ('owner_admin','members','disabled')),
   max_members INTEGER NOT NULL DEFAULT 100 CHECK(max_members > 0),
   ultimate BOOLEAN NOT NULL DEFAULT FALSE,
@@ -78,6 +79,44 @@ var schema = []string{
   request_id TEXT
 )`,
 	`CREATE INDEX IF NOT EXISTS room_audit_room_at ON room_audit(room_id,at)`,
+	`ALTER TABLE rooms ADD COLUMN IF NOT EXISTS password_hash TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE rooms DROP CONSTRAINT IF EXISTS rooms_allow_guests_check`,
+	`ALTER TABLE rooms ALTER COLUMN allow_guests SET DEFAULT TRUE`,
+	`CREATE TABLE IF NOT EXISTS guest_profiles (
+  subject TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  avatar TEXT NOT NULL DEFAULT '',
+  updated_at BIGINT NOT NULL
+)`,
+}
+
+func hashRoomPassword(roomID, password string) string {
+	sum := sha256.Sum256([]byte(roomID + ":" + password))
+	return hex.EncodeToString(sum[:])
+}
+
+func validSubjectPrefix(subject Subject) bool {
+	value := string(subject)
+	if rest, ok := strings.CutPrefix(value, "account:"); ok {
+		return rest != ""
+	}
+	if rest, ok := strings.CutPrefix(value, "guest:"); ok {
+		return rest != ""
+	}
+	return false
+}
+
+func validGuestID(id string) bool {
+	if len(id) < 8 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func OpenStore(ctx context.Context, databaseURL string) (*Store, error) {
@@ -146,15 +185,16 @@ func scanRoom(row pgx.Row) (Room, error) {
 	var room Room
 	var visibility, status, invitePolicy string
 	var maxMembers int64
-	err := row.Scan(&room.ID, &room.Name, &room.Description, &visibility, &room.Owner, &status, &room.AllowGuests, &invitePolicy, &maxMembers, &room.Ultimate, &room.ACLVersion, &room.CreatedAt, &room.UpdatedAt)
+	err := row.Scan(&room.ID, &room.Name, &room.Description, &visibility, &room.Owner, &status, &room.AllowGuests, &invitePolicy, &maxMembers, &room.Ultimate, &room.ACLVersion, &room.CreatedAt, &room.UpdatedAt, &room.PasswordHash)
 	room.Visibility = acl.Visibility(visibility)
 	room.Status = status
 	room.InvitePolicy = invitePolicy
 	room.MaxMembers = int(maxMembers)
+	room.HasPassword = room.PasswordHash != ""
 	return room, err
 }
 
-const roomColumns = "id,name,description,visibility,owner_subject,status,allow_guests,invite_policy,max_members,ultimate,acl_version,created_at,updated_at"
+const roomColumns = "id,name,description,visibility,owner_subject,status,allow_guests,invite_policy,max_members,ultimate,acl_version,created_at,updated_at,password_hash"
 
 func getRoom(ctx context.Context, q dbQuery, id string, includeDeleted bool) (Room, error) {
 	query := "SELECT " + roomColumns + " FROM rooms WHERE id=$1"
@@ -196,20 +236,30 @@ func bumpACL(ctx context.Context, q dbQuery, roomID string, now int64) error {
 }
 
 func (s *Store) CreateRoom(ctx context.Context, owner Subject, input CreateRoomInput) (Room, error) {
-	if !strings.HasPrefix(string(owner), "account:") || input.Visibility != Public && input.Visibility != Private {
+	if !validSubjectPrefix(owner) {
+		return Room{}, ErrInvalid
+	}
+	if input.Visibility == "" {
+		input.Visibility = Public
+	}
+	if input.Visibility != Public && input.Visibility != Private {
 		return Room{}, ErrInvalid
 	}
 	input.Name = strings.TrimSpace(input.Name)
 	input.Description = strings.TrimSpace(input.Description)
-	if input.Name == "" || len([]rune(input.Name)) > 80 || len([]rune(input.Description)) > 500 {
+	ownerName := strings.TrimSpace(input.OwnerName)
+	if input.Name == "" || len([]rune(input.Name)) > 80 || len([]rune(input.Description)) > 500 || len([]rune(input.Password)) > 64 || len([]rune(ownerName)) > 80 {
 		return Room{}, ErrInvalid
 	}
 	id, err := newID()
 	if err != nil {
 		return Room{}, err
 	}
+	passwordHash := ""
+	if input.Password != "" {
+		passwordHash = hashRoomPassword(id, input.Password)
+	}
 	now := nowMillis()
-	allowGuests := input.Visibility == Public
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Room{}, err
@@ -222,12 +272,18 @@ func (s *Store) CreateRoom(ctx context.Context, owner Subject, input CreateRoomI
 	if count >= 20 {
 		return Room{}, ErrConflict
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO rooms(id,name,description,visibility,owner_subject,allow_guests,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, id, input.Name, input.Description, string(input.Visibility), string(owner), allowGuests, now, now)
+	_, err = tx.Exec(ctx, `INSERT INTO rooms(id,name,description,visibility,owner_subject,allow_guests,created_at,updated_at,password_hash) VALUES($1,$2,$3,$4,$5,TRUE,$6,$7,$8)`, id, input.Name, input.Description, string(input.Visibility), string(owner), now, now, passwordHash)
 	if err != nil {
 		return Room{}, err
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO room_members(room_id,subject,role,joined_at,updated_at) VALUES($1,$2,'owner',$3,$4)`, id, string(owner), now, now); err != nil {
 		return Room{}, err
+	}
+	if strings.HasPrefix(string(owner), "guest:") && ownerName != "" {
+		if _, err := tx.Exec(ctx, `INSERT INTO guest_profiles(subject,name,avatar,updated_at) VALUES($1,$2,'',$3)
+ON CONFLICT(subject) DO UPDATE SET name=excluded.name,updated_at=excluded.updated_at`, string(owner), ownerName, now); err != nil {
+			return Room{}, err
+		}
 	}
 	if err = audit(ctx, tx, owner, id, "room.create", ""); err != nil {
 		return Room{}, err
@@ -258,7 +314,7 @@ WHERE r.status='active' AND (r.visibility='public' OR m.subject IS NOT NULL) AND
 	if err := s.pool.QueryRow(ctx, "SELECT COUNT(*) "+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.pool.Query(ctx, `SELECT r.id,r.name,r.description,r.visibility,r.created_at,r.ultimate,COALESCE(m.role,'') `+where+` ORDER BY r.created_at DESC LIMIT $4 OFFSET $5`, append(args, limit, offset)...)
+	rows, err := s.pool.Query(ctx, `SELECT r.id,r.name,r.description,r.visibility,r.created_at,r.ultimate,COALESCE(m.role,''),(r.password_hash <> '') `+where+` ORDER BY r.created_at DESC LIMIT $4 OFFSET $5`, append(args, limit, offset)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -267,13 +323,13 @@ WHERE r.status='active' AND (r.visibility='public' OR m.subject IS NOT NULL) AND
 	for rows.Next() {
 		var item RoomListItem
 		var storedRole, visibility string
-		if err := rows.Scan(&item.ID, &item.Name, &item.Description, &visibility, &item.CreateTime, &item.Ultimate, &storedRole); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &item.Description, &visibility, &item.CreateTime, &item.Ultimate, &storedRole, &item.HasPassword); err != nil {
 			return nil, 0, err
 		}
 		item.Visibility = acl.Visibility(visibility)
 		stored := Role(storedRole)
-		item.CanEnter = acl.CanView(item.Visibility, viewer != nil, stored)
 		item.Role = acl.ResolveRole(item.Visibility, viewer != nil, stored)
+		item.CanEnter = true
 		items = append(items, item)
 	}
 	return items, int(total), rows.Err()
@@ -293,8 +349,11 @@ func (s *Store) UpdateRoom(ctx context.Context, id string, actor Subject, patch 
 	if err != nil {
 		return Room{}, err
 	}
-	if patch.Visibility != nil && !acl.Permit(role, acl.ChangeVisibility) || (patch.Name != nil || patch.Description != nil) && !acl.Permit(role, acl.Update) {
+	if patch.Visibility != nil && !acl.Permit(role, acl.ChangeVisibility) || (patch.Name != nil || patch.Description != nil || patch.Password != nil) && !acl.Permit(role, acl.Update) {
 		return Room{}, ErrForbidden
+	}
+	if patch.Password != nil && len([]rune(*patch.Password)) > 64 {
+		return Room{}, ErrInvalid
 	}
 	now := nowMillis()
 	aclChanged := false
@@ -322,11 +381,20 @@ func (s *Store) UpdateRoom(ctx context.Context, id string, actor Subject, patch 
 		if room.Ultimate {
 			return Room{}, ErrForbidden
 		}
-		allowGuests := *patch.Visibility == Public
-		if _, err := tx.Exec(ctx, "UPDATE rooms SET visibility=$1,allow_guests=$2,updated_at=$3 WHERE id=$4", string(*patch.Visibility), allowGuests, now, id); err != nil {
+		if _, err := tx.Exec(ctx, "UPDATE rooms SET visibility=$1,allow_guests=TRUE,updated_at=$2 WHERE id=$3", string(*patch.Visibility), now, id); err != nil {
 			return Room{}, err
 		}
 		aclChanged = room.Visibility != *patch.Visibility
+	}
+	if patch.Password != nil {
+		passwordHash := ""
+		if *patch.Password != "" {
+			passwordHash = hashRoomPassword(id, *patch.Password)
+		}
+		if _, err := tx.Exec(ctx, "UPDATE rooms SET password_hash=$1,updated_at=$2 WHERE id=$3", passwordHash, now, id); err != nil {
+			return Room{}, err
+		}
+		aclChanged = aclChanged || passwordHash != room.PasswordHash
 	}
 	if aclChanged {
 		if err := bumpACL(ctx, tx, id, now); err != nil {
@@ -364,10 +432,10 @@ func (s *Store) DeleteRoom(ctx context.Context, id string, actor Subject) error 
 	return tx.Commit(ctx)
 }
 
-// ListMembers returns active membership rows. Account display data is attached
-// by the HTTP layer through the user directory.
+// ListMembers returns active membership rows. Guest display data comes from
+// guest_profiles; account display data is attached by the HTTP layer.
 func (s *Store) ListMembers(ctx context.Context, id string) ([]Member, error) {
-	rows, err := s.pool.Query(ctx, `SELECT subject,role,status,COALESCE(invited_by,''),joined_at,updated_at FROM room_members WHERE room_id=$1 AND status='active' ORDER BY joined_at`, id)
+	rows, err := s.pool.Query(ctx, `SELECT m.subject,m.role,m.status,COALESCE(m.invited_by,''),m.joined_at,m.updated_at,COALESCE(g.name,''),COALESCE(g.avatar,'') FROM room_members m LEFT JOIN guest_profiles g ON g.subject=m.subject WHERE m.room_id=$1 AND m.status='active' ORDER BY m.joined_at`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +444,7 @@ func (s *Store) ListMembers(ctx context.Context, id string) ([]Member, error) {
 	for rows.Next() {
 		var member Member
 		var role string
-		if err := rows.Scan(&member.Subject, &role, &member.Status, &member.InvitedBy, &member.JoinedAt, &member.UpdatedAt); err != nil {
+		if err := rows.Scan(&member.Subject, &role, &member.Status, &member.InvitedBy, &member.JoinedAt, &member.UpdatedAt, &member.Name, &member.Avatar); err != nil {
 			return nil, err
 		}
 		member.Role = Role(role)
@@ -422,9 +490,9 @@ func (s *Store) RemoveMember(ctx context.Context, id string, actor, target Subje
 }
 
 // SetMemberRole upserts a member role. The caller is responsible for verifying
-// that the target account exists; account data lives in livehouse-user.
+// that a target account exists; account data lives in livehouse-user.
 func (s *Store) SetMemberRole(ctx context.Context, id string, actor, target Subject, role Role) error {
-	if role != RoleAdmin && role != RoleMember || !strings.HasPrefix(string(target), "account:") {
+	if role != RoleAdmin && role != RoleMember || !validSubjectPrefix(target) {
 		return ErrInvalid
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -432,8 +500,7 @@ func (s *Store) SetMemberRole(ctx context.Context, id string, actor, target Subj
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	room, err := getRoom(ctx, tx, id, false)
-	if err != nil {
+	if _, err := getRoom(ctx, tx, id, false); err != nil {
 		return err
 	}
 	actorRole, err := getRole(ctx, tx, id, actor)
@@ -446,9 +513,6 @@ func (s *Store) SetMemberRole(ctx context.Context, id string, actor, target Subj
 	}
 	if !acl.PermitMember(actorRole, targetRole, acl.SetRole) {
 		return ErrForbidden
-	}
-	if room.Visibility == Private && targetRole == "" {
-		return ErrNotFound
 	}
 	now := nowMillis()
 	_, err = tx.Exec(ctx, `INSERT INTO room_members(room_id,subject,role,joined_at,updated_at) VALUES($1,$2,$3,$4,$5)
@@ -634,7 +698,7 @@ func (s *Store) PreviewRoomCode(ctx context.Context, code string) (RoomCodePrevi
 }
 
 func (s *Store) AcceptRoomCode(ctx context.Context, code string, actor Subject) (string, error) {
-	if !strings.HasPrefix(string(actor), "account:") {
+	if !validSubjectPrefix(actor) {
 		return "", ErrUnauthorized
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -689,12 +753,8 @@ func (s *Store) Policy(ctx context.Context, id string) (RoomPolicy, error) {
 	if err != nil {
 		return RoomPolicy{}, err
 	}
-	policy := RoomPolicy{RoomID: room.ID, Status: room.Status, Name: room.Name, Description: room.Description, Visibility: room.Visibility, AllowGuests: room.AllowGuests, MaxMembers: room.MaxMembers, Ultimate: room.Ultimate, Owner: room.Owner, Admins: make([]string, 0), Members: make([]PolicyMember, 0), ACLVersion: room.ACLVersion, UpdatedAt: room.UpdatedAt}
-	filter := ""
-	if room.Visibility == Public {
-		filter = " AND role IN ('owner','admin')"
-	}
-	rows, err := s.pool.Query(ctx, "SELECT subject,role FROM room_members WHERE room_id=$1 AND status='active'"+filter+" ORDER BY joined_at", id)
+	policy := RoomPolicy{RoomID: room.ID, Status: room.Status, Name: room.Name, Description: room.Description, Visibility: room.Visibility, AllowGuests: true, PasswordHash: room.PasswordHash, MaxMembers: room.MaxMembers, Ultimate: room.Ultimate, Owner: room.Owner, Admins: make([]string, 0), Members: make([]PolicyMember, 0), ACLVersion: room.ACLVersion, UpdatedAt: room.UpdatedAt}
+	rows, err := s.pool.Query(ctx, "SELECT subject,role FROM room_members WHERE room_id=$1 AND status='active' ORDER BY joined_at", id)
 	if err != nil {
 		return RoomPolicy{}, err
 	}
@@ -740,4 +800,51 @@ ON CONFLICT(id) DO NOTHING`, room.ID, room.Name, room.Description, string(room.V
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func (s *Store) UpsertGuestProfile(ctx context.Context, subject Subject, name, avatar string) error {
+	if !strings.HasPrefix(string(subject), "guest:") || len(string(subject)) <= len("guest:") {
+		return ErrInvalid
+	}
+	name = strings.TrimSpace(name)
+	if name == "" || len([]rune(name)) > 80 || len([]rune(avatar)) > 512 {
+		return ErrInvalid
+	}
+	_, err := s.pool.Exec(ctx, `INSERT INTO guest_profiles(subject,name,avatar,updated_at) VALUES($1,$2,$3,$4)
+ON CONFLICT(subject) DO UPDATE SET name=excluded.name,avatar=CASE WHEN excluded.avatar<>'' THEN excluded.avatar ELSE guest_profiles.avatar END,updated_at=excluded.updated_at`, string(subject), name, avatar, nowMillis())
+	return err
+}
+
+func (s *Store) GuestProfile(ctx context.Context, subject Subject) (name, avatar string, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT name,avatar FROM guest_profiles WHERE subject=$1`, string(subject)).Scan(&name, &avatar)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", nil
+	}
+	return name, avatar, err
+}
+
+func (s *Store) VerifyRoomPassword(ctx context.Context, roomID string, subject Subject, password string) (Room, error) {
+	room, err := s.GetRoom(ctx, roomID)
+	if err != nil {
+		return Room{}, err
+	}
+	if room.PasswordHash == "" {
+		return room, nil
+	}
+	if subject != "" {
+		role, err := s.Role(ctx, roomID, subject)
+		if err != nil {
+			return Room{}, err
+		}
+		if role.Valid() {
+			return room, nil
+		}
+	}
+	if password == "" {
+		return Room{}, ErrPasswordRequired
+	}
+	if subtle.ConstantTimeCompare([]byte(hashRoomPassword(roomID, password)), []byte(room.PasswordHash)) != 1 {
+		return Room{}, ErrPasswordWrong
+	}
+	return room, nil
 }

@@ -1,9 +1,10 @@
 import type { IconName } from './icon'
-import { effect, Overlay, safeAreaInsets, signal, Text, View, windowSize } from 'nsh'
+import { createSignal, createTrackedEffect, For, Show } from 'solid-js'
 import { useStore } from '@/hooks/use-store'
 import { notificationStore } from '@/stores/notification-store'
 import { playerStore } from '@/stores/player-store'
-import { brand, compact, font, foreground, muted, success, warning } from '@/theme'
+import { css } from '@/styles'
+import { border, brand, compact, font, foreground, motionDuration, muted, success, warning } from '@/theme'
 import { Icon } from './icon'
 import { IconButton, Modal, TextButton } from './ui'
 
@@ -17,47 +18,78 @@ const notificationIcons: Record<string, IconName> = {
 export function Notifications() {
   const notifications = useStore(notificationStore, state => state.notifications)
   const mobile = compact
-  const insets = safeAreaInsets()
   return (
-    <Overlay style={{ position: 'fixed', top: insets().top + (mobile() ? 76 : 88), left: '50%', width: Math.min(420, Math.max(0, windowSize().width - 32)), maxHeight: Math.max(0, windowSize().height - 160), translate: ['-50%', 0], gap: 8, pointerEvents: 'none', zIndex: 100 }}>
-      <Each of={notifications().filter(item => item.show)} key={item => item.id}>
+    <div
+      aria-live="polite"
+      style={css({
+        position: 'fixed',
+        top: `calc(env(safe-area-inset-top, 0px) + ${mobile() ? 76 : 88}px)`,
+        left: '50%',
+        transform: 'translateX(-50%)',
+        width: 'min(420px, calc(100vw - 32px))',
+        maxHeight: `calc(100dvh - ${mobile() ? 180 : 160}px)`,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+        pointerEvents: 'none',
+        zIndex: 1000,
+      })}
+    >
+      <For each={notifications().filter(item => item.show)}>
         {item => (
-          <View
-            accessibilityLabel={item().message}
-            style={{ flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 12, borderWidth: 1, borderColor: '#333337', borderRadius: 16, backgroundColor: '#303034', boxShadow: '0 8px 24px rgba(0,0,0,0.24)', pointerEvents: 'auto' }}
+          <div
+            role={item.type === 'error' ? 'alert' : 'status'}
+            aria-label={item.message}
+            class="animate-fade-in"
+            style={css({
+              display: 'flex',
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 12,
+              flexShrink: 0,
+              paddingHorizontal: 16,
+              paddingVertical: 12,
+              borderWidth: 1,
+              borderColor: border,
+              borderRadius: 16,
+              backgroundColor: '#303034',
+              boxShadow: '0 8px 24px rgba(0,0,0,0.24)',
+              pointerEvents: 'auto',
+              transition: `opacity ${motionDuration(150)}ms ease`,
+            })}
           >
-            <Icon name={notificationIcons[item().type || 'info']} color={item().type === 'error' ? '#ff929a' : item().type === 'success' ? success : item().type === 'warning' ? warning : brand} />
-            <Text style={[font(), { color: foreground, flex: 1, minWidth: 0 }]}>{item().message}</Text>
-            <IconButton icon="X" label="关闭通知" onPress={() => notificationStore.hide(item().id)} />
-          </View>
+            <Icon name={notificationIcons[item.type || 'info'] ?? 'Info'} color={item.type === 'error' ? '#ff929a' : item.type === 'success' ? success : item.type === 'warning' ? warning : brand} />
+            <span style={css(font(), { color: foreground, flex: 1, minWidth: 0, overflowWrap: 'anywhere' })}>{item.message}</span>
+            <IconButton icon="X" label="关闭通知" onPress={() => notificationStore.hide(item.id)} />
+          </div>
         )}
-      </Each>
-    </Overlay>
+      </For>
+    </div>
   )
 }
 
 export function SystemPrompts(props: { enabled: boolean }) {
   const manual = useStore(playerStore, state => state.needManualStartPlay)
-  const dismissed = signal(false)
-  const close = () => dismissed.set(true)
-  effect(() => {
+  const [dismissed, setDismissed] = createSignal(false)
+  const close = () => setDismissed(true)
+  createTrackedEffect(() => {
     if (!manual())
-      dismissed.set(false)
+      setDismissed(false)
   })
   return (
-    <If when={props.enabled && manual() && !dismissed()}>
+    <Show when={props.enabled && manual() && !dismissed()}>
       <Modal title="音乐已就绪" onClose={close}>
-        <View style={{ gap: 24 }}>
-          <Text style={[font(), { color: muted }]}>浏览器需要你点击一次，才能开始播放音乐。</Text>
-          <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 12 }}>
+        <div style={css({ display: 'flex', flexDirection: 'column', gap: 24 })}>
+          <span style={css(font(), { color: muted })}>浏览器需要你点击一次，才能开始播放音乐。</span>
+          <div style={css({ display: 'flex', flexDirection: 'row', justifyContent: 'flex-end', gap: 12 })}>
             <TextButton title="稍后播放" variant="secondary" onPress={close} />
             <TextButton
               title="开始播放"
               onPress={() => void playerStore.onCanPlay()}
             />
-          </View>
-        </View>
+          </div>
+        </div>
       </Modal>
-    </If>
+    </Show>
   )
 }

@@ -35,7 +35,7 @@ func New(baseURL, token string, client *http.Client) *Client {
 	return &Client{baseURL: strings.TrimRight(baseURL, "/"), token: strings.TrimSpace(token), http: client}
 }
 
-func (c *Client) Call(ctx context.Context, operation, roomID, credential string, data any, target any) error {
+func (c *Client) Call(ctx context.Context, operation, roomID, credential string, data any, target any, extraHeaders ...map[string]string) error {
 	body, err := json.Marshal(request{Type: operation, RoomID: roomID, Data: data})
 	if err != nil {
 		return err
@@ -50,6 +50,11 @@ func (c *Client) Call(ctx context.Context, operation, roomID, credential string,
 	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	for _, headers := range extraHeaders {
+		for key, value := range headers {
+			req.Header.Set(key, value)
+		}
 	}
 	response, err := c.http.Do(req)
 	if err != nil {

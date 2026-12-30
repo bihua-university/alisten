@@ -9,11 +9,13 @@ import (
 )
 
 var (
-	ErrNotFound     = errors.New("not found")
-	ErrUnauthorized = auth.ErrUnauthorized
-	ErrForbidden    = acl.ErrForbidden
-	ErrConflict     = errors.New("conflict")
-	ErrInvalid      = errors.New("invalid argument")
+	ErrNotFound         = errors.New("not found")
+	ErrUnauthorized     = auth.ErrUnauthorized
+	ErrForbidden        = acl.ErrForbidden
+	ErrConflict         = errors.New("conflict")
+	ErrInvalid          = errors.New("invalid argument")
+	ErrPasswordRequired = errors.New("room password required")
+	ErrPasswordWrong    = errors.New("room password wrong")
 )
 
 type Room struct {
@@ -30,6 +32,8 @@ type Room struct {
 	ACLVersion   int64          `json:"aclVersion"`
 	CreatedAt    int64          `json:"createTime"`
 	UpdatedAt    int64          `json:"updatedAt"`
+	PasswordHash string         `json:"-"`
+	HasPassword  bool           `json:"hasPassword"`
 }
 
 type RoomListItem struct {
@@ -42,6 +46,7 @@ type RoomListItem struct {
 	Ultimate    bool           `json:"ultimate"`
 	Role        Role           `json:"role"`
 	CanEnter    bool           `json:"canEnter"`
+	HasPassword bool           `json:"hasPassword"`
 }
 
 type Member struct {
@@ -61,19 +66,20 @@ type PolicyMember struct {
 }
 
 type RoomPolicy struct {
-	RoomID      string         `json:"roomId"`
-	Status      string         `json:"status"`
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	Visibility  acl.Visibility `json:"visibility"`
-	AllowGuests bool           `json:"allowGuests"`
-	MaxMembers  int            `json:"maxMembers"`
-	Ultimate    bool           `json:"ultimate"`
-	Owner       string         `json:"owner"`
-	Admins      []string       `json:"admins"`
-	Members     []PolicyMember `json:"members"`
-	ACLVersion  int64          `json:"aclVersion"`
-	UpdatedAt   int64          `json:"updatedAt"`
+	RoomID       string         `json:"roomId"`
+	Status       string         `json:"status"`
+	Name         string         `json:"name"`
+	Description  string         `json:"description"`
+	Visibility   acl.Visibility `json:"visibility"`
+	AllowGuests  bool           `json:"allowGuests"`
+	PasswordHash string         `json:"passwordHash"`
+	MaxMembers   int            `json:"maxMembers"`
+	Ultimate     bool           `json:"ultimate"`
+	Owner        string         `json:"owner"`
+	Admins       []string       `json:"admins"`
+	Members      []PolicyMember `json:"members"`
+	ACLVersion   int64          `json:"aclVersion"`
+	UpdatedAt    int64          `json:"updatedAt"`
 }
 
 type RoomCode struct {
@@ -94,12 +100,15 @@ type CreateRoomInput struct {
 	Name        string
 	Description string
 	Visibility  acl.Visibility
+	Password    string
+	OwnerName   string
 }
 
 type RoomPatch struct {
 	Name        *string
 	Description *string
 	Visibility  *acl.Visibility
+	Password    *string
 }
 
 func nowMillis() int64 { return time.Now().UnixMilli() }

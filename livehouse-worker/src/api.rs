@@ -22,7 +22,7 @@ use tokio_tungstenite::{
 use tower::service_fn;
 
 use crate::{
-    auth::{AuthMode, Principal, SharedAuthenticator},
+    auth::{Principal, SharedAuthenticator},
     model::{now_ms, PlayMode, Track, User},
     protocol::{
         event, json_response, sync_required, ErrorCode, HttpResponse, Incoming, LivehouseError,
@@ -110,9 +110,6 @@ fn connect_query(request: &HyperRequest) -> Result<ConnectQuery, LivehouseError>
     {
         match key.as_ref() {
             "roomId" | "houseId" => query.room_id = value.into_owned(),
-            "password" | "housePwd" => {
-                return Err(LivehouseError::invalid("房间密码已移除，请升级客户端"))
-            }
             _ => {}
         }
     }
@@ -207,6 +204,10 @@ struct AuthenticateRequest {
     access_token: String,
     #[serde(default)]
     display_name: Option<String>,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    guest_id: Option<String>,
     #[serde(default, rename = "clientTimeMs")]
     _client_time_ms: u64,
 }
@@ -216,23 +217,25 @@ async fn authenticate_socket(
     room_id: &str,
     input: AuthenticateRequest,
 ) -> Result<(Arc<Room>, Session), LivehouseError> {
-    let principal = if input.access_token.is_empty() {
-        if state.auth.mode() == AuthMode::Required {
-            return Err(LivehouseError::new(
-                ErrorCode::Unauthenticated,
-                "必须登录后进入房间",
-            ));
-        }
-        None
-    } else {
+    let principal = if !input.access_token.is_empty() {
         Some(state.auth.authenticate(&input.access_token).await?)
+    } else {
+        Some(Principal::guest_with_id(
+            input.guest_id.clone(),
+            input.display_name.clone(),
+        )?)
     };
-    let (room, session) = state.rooms.authenticate(room_id, principal).await?;
-    if session.user.kind == crate::model::UserKind::Guest && input.display_name.is_some() {
-        let mut session = session;
-        let user = User::from_guest_profile(input.display_name.unwrap_or_default(), &session.user)?;
-        session.user = user;
-        return Ok((room, session));
+    let (room, session) = state
+        .rooms
+        .authenticate(room_id, principal, Some(&input.password))
+        .await?;
+    if session.user.kind == crate::model::UserKind::Guest {
+        if let Some(name) = input.display_name.filter(|n| !n.trim().is_empty()) {
+            let mut session = session;
+            let user = User::from_guest_profile(name, &session.user)?;
+            session.user = user;
+            return Ok((room, session));
+        }
     }
     Ok((room, session))
 }
@@ -313,7 +316,7 @@ async fn serve_websocket(state: AppState, socket: Socket, room_id: String, clien
         }
     };
     if session.user.kind == crate::model::UserKind::Guest
-        && !state.limiter.allow(format!("guest:{client_ip}"), 10)
+        && !state.limiter.allow(format!("guest:{client_ip}"), 30)
     {
         let error = LivehouseError::new(ErrorCode::RateLimited, "游客进入次数过多，请稍后再试");
         let _ = sender
@@ -665,6 +668,13 @@ async fn rpc(state: AppState, request: HyperRequest) -> Result<HttpResponse, Liv
             {
                 outgoing = outgoing.header("X-Alisten-Credential", credential);
             }
+            if let Some(guest_id) = parts
+                .headers
+                .get("X-Alisten-Guest-Id")
+                .and_then(|value| value.to_str().ok())
+            {
+                outgoing = outgoing.header("X-Alisten-Guest-Id", guest_id);
+            }
             let response = outgoing.send().await.map_err(|error| {
                 LivehouseError::unavailable(format!("RPC 节点转发失败: {error}"))
             })?;
@@ -705,25 +715,27 @@ async fn rpc(state: AppState, request: HyperRequest) -> Result<HttpResponse, Liv
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or_default();
             let principal = if credential.is_empty() {
-                if state.auth.mode() == AuthMode::Required {
-                    return Err(LivehouseError::new(
-                        ErrorCode::Unauthenticated,
-                        "必须登录后执行此操作",
-                    ));
-                }
                 let display_name = request
                     .data
                     .get("user")
                     .and_then(|user| user.get("name"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                Some(Principal::guest(display_name)?)
+                let guest_id = parts
+                    .headers
+                    .get("X-Alisten-Guest-Id")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                match guest_id {
+                    Some(guest_id) => Some(Principal::guest_with_id(Some(guest_id), display_name)?),
+                    None => Some(Principal::guest(display_name)?),
+                }
             } else {
                 Some(state.auth.authenticate(credential).await?)
             };
             let (room, session) = state
                 .rooms
-                .authenticate(&request.room_id, principal)
+                .authenticate(&request.room_id, principal, None)
                 .await?;
             if request.operation == "room.enter" {
                 json!(room.info().await)
@@ -780,5 +792,149 @@ mod tests {
         }
         assert!(!limiter.allow("guest:one".into(), 10));
         assert!(limiter.allow("guest:two".into(), 10));
+    }
+
+    #[tokio::test]
+    async fn guest_password_pick_and_remove_flow() {
+        use std::io::{Read, Write};
+
+        use crate::{
+            model::{Role, UserKind},
+            policy::{hash_room_password, PolicyClient},
+            store::MemoryStore,
+        };
+
+        let room_id = "room-pw";
+        let password_hash = hash_room_password(room_id, "secret");
+        let policy_body = json!({
+            "roomId": room_id,
+            "status": "active",
+            "name": "Password Room",
+            "description": "",
+            "visibility": "public",
+            "allowGuests": false,
+            "passwordHash": password_hash,
+            "maxMembers": 100,
+            "owner": "account:owner",
+            "admins": [],
+            "members": [{ "subject": "account:owner", "role": "owner" }],
+            "aclVersion": 1,
+            "updatedAt": 1
+        })
+        .to_string();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buffer = [0; 2048];
+                let _ = stream.read(&mut buffer);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    policy_body.len(),
+                    policy_body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let policies = Arc::new(PolicyClient::new(
+            format!("http://{address}"),
+            None,
+            30,
+            300,
+        ));
+        let store = Arc::new(MemoryStore::default());
+        let rooms = Arc::new(RoomManager::new(
+            store,
+            policies,
+            "node-a".into(),
+            100,
+            4,
+            true,
+            1000,
+        ));
+
+        let ws_principal =
+            Principal::guest_with_id(Some("guestid12345678".into()), Some("昵称小明".into()))
+                .unwrap();
+        let (room, session) = rooms
+            .authenticate(room_id, Some(ws_principal), Some("secret"))
+            .await
+            .unwrap();
+        assert_eq!(session.subject, "guest:guestid12345678");
+        assert_eq!(session.user.name, "昵称小明");
+        assert_eq!(session.role, Role::Member);
+        assert_eq!(session.user.kind, UserKind::Guest);
+        room.join(1, session.clone()).await.unwrap();
+        let session1 = Arc::new(RwLock::new(session));
+
+        for (track_id, name) in [("track-one", "第一首"), ("track-two", "第二首")] {
+            let payload = json!({
+                "song": { "id": track_id, "source": "qq", "name": name, "durationMs": 60_000 },
+                "user": { "name": "昵称小明" }
+            });
+            let track_user_name = payload
+                .get("user")
+                .and_then(|u| u.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let guest_id = Some("guestid12345678".to_owned());
+            let principal = match guest_id {
+                Some(guest_id) => Principal::guest_with_id(Some(guest_id), track_user_name),
+                None => Principal::guest(track_user_name),
+            }
+            .unwrap();
+            let (rpc_room, rpc_session) = rooms
+                .authenticate(room_id, Some(principal), None)
+                .await
+                .unwrap();
+            execute(
+                &rpc_room,
+                &Arc::new(RwLock::new(rpc_session)),
+                None,
+                "queue.enqueue",
+                payload,
+            )
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(
+            room.playback().await.song.unwrap().id,
+            "track-one".to_owned()
+        );
+        let queued = room.queue().await.queue.items;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].song.id, "track-two");
+        assert_eq!(queued[0].user.name, "昵称小明");
+
+        let other_principal =
+            Principal::guest_with_id(Some("otherguest123".into()), Some("另一位游客".into()))
+                .unwrap();
+        let (other_room, other_session) = rooms
+            .authenticate(room_id, Some(other_principal), Some("secret"))
+            .await
+            .unwrap();
+        assert_eq!(other_session.subject, "guest:otherguest123");
+        other_room.join(2, other_session.clone()).await.unwrap();
+
+        let remove_req = json!({ "id": "track-two", "source": "qq" });
+        let err = execute(
+            &other_room,
+            &Arc::new(RwLock::new(other_session)),
+            Some(2),
+            "queue.remove",
+            remove_req.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Forbidden);
+
+        execute(&room, &session1, Some(1), "queue.remove", remove_req)
+            .await
+            .unwrap();
+        assert!(room.queue().await.queue.items.is_empty());
     }
 }

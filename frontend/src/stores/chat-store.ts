@@ -72,7 +72,8 @@ class ChatStore extends Store<ChatState> {
     try {
       const data = await websocketStore.request('members.get', {})
       this.applyMembers(data)
-    } catch (error) {
+    }
+    catch (error) {
       notificationStore.error(error instanceof Error ? error.message : '获取在线用户失败')
     }
   }

@@ -50,9 +50,11 @@ export async function readReplayGain(url: string, signal: AbortSignal): Promise<
           coefficient = gain
       },
     })
-  } catch {
+  }
+  catch {
     // 有限文件头可能在音频帧中截断，保留此前已经读到的标签。
-  } finally {
+  }
+  finally {
     clearTimeout(timeout)
     signal.removeEventListener('abort', abort)
     controller.abort()

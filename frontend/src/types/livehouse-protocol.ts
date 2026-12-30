@@ -52,6 +52,8 @@ export interface PickRequestFields {
   id?: string
   name?: string
   source: Source
+  password?: string
+  userName?: string
 }
 export type PickRequest = PickRequestFields & ({ id: string } | { name: string })
 
@@ -177,6 +179,8 @@ export interface User {
 export interface SessionAuthentication {
   accessToken?: string
   displayName?: string
+  guestId?: string
+  password?: string
   clientTimeMs: number
 }
 

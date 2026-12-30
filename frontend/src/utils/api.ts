@@ -1,12 +1,16 @@
 import type { RoomInfo } from '@/types'
 import type { MusicSearchResult, PickRequest, PickResult, PlaylistSearchResult, ResolvedSong, SearchRequest } from '@/types/livehouse-protocol'
+import { authStore } from '@/stores/auth-store'
 import { roomStore } from '@/stores/room-store'
 import { authFetch, publicFetch } from './api-client'
+import { currentGuestName, getGuestId } from './guest'
 
 export interface CreateRoomRequest {
   name: string
   desc?: string
   visibility: 'public' | 'private'
+  password?: string
+  ownerName?: string
 }
 
 export interface CreateRoomResponse {
@@ -64,6 +68,24 @@ export async function deleteRoom(id: string): Promise<void> {
   return parseResponse(response)
 }
 
+export async function updateRoomPassword(id: string, password: string): Promise<void> {
+  const response = await authFetch(`/api/house/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  })
+  return parseResponse(response)
+}
+
+export async function saveGuestProfile(name: string, avatar = ''): Promise<{ subject: string, name: string, avatar: string }> {
+  const response = await authFetch('/api/house/guest-profile', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, avatar }),
+  })
+  return parseResponse(response)
+}
+
 export async function getRoomCode(roomId: string): Promise<RoomCodeDetails> {
   const response = await authFetch(`/api/house/${encodeURIComponent(roomId)}/code`)
   return parseResponse(response)
@@ -83,7 +105,7 @@ export async function acceptRoomCode(code: string): Promise<CreateRoomResponse> 
 }
 
 function roomCredentials() {
-  return { houseId: roomStore.state.id }
+  return { houseId: roomStore.state.id, password: roomStore.state.password || '' }
 }
 
 async function postMusic<T>(path: string, data: object): Promise<T> {
@@ -104,11 +126,16 @@ export function searchPlaylists(request: SearchRequest): Promise<PlaylistSearchR
 }
 
 export function pickMusic(request: PickRequest): Promise<PickResult> {
-  return postMusic<PickResult>('/api/music/pick', request)
+  return postMusic<PickResult>('/api/music/pick', {
+    ...request,
+    password: roomStore.state.password || '',
+    userName: authStore.state.account?.name || currentGuestName(),
+    guestId: getGuestId(),
+  })
 }
 
 export function recommendMusic(id?: string): Promise<MusicSearchResult> {
-  return postMusic<MusicSearchResult>('/api/music/recommend', { id })
+  return postMusic<MusicSearchResult>('/api/music/recommend', { id, password: roomStore.state.password || '' })
 }
 
 export function resolveMusic(source: ResolvedSong['source'], id: string): Promise<ResolvedSong> {
