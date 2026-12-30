@@ -1,4 +1,4 @@
-# 同频（Alisten）Web 前端
+# 壁画听歌房（Alisten）Web 前端
 
 基于 **SolidJS 2** 和 **TypeScript** 的多人同步听歌 Web 应用。多人可在同一房间同步播放、点歌、看歌词、投票切歌与聊天。
 

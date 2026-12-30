@@ -25,7 +25,7 @@ const config: AppConfig = {
     baseUrl: 'https://bihua-alisten-api.ggemo.com',
   },
   app: {
-    name: '同频',
+    name: '壁画听歌房',
     version: '0.0.1',
   },
 }

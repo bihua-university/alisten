@@ -473,7 +473,7 @@ export function App() {
             </Show>
             <Show when={compact()}>
               <div style={css({ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2, alignItems: 'center' })}>
-                <span class="truncate" style={css(font(), { maxWidth: '100%', color: foreground, fontWeight: '600', textAlign: 'center' })}>{joined() ? roomName() || '同频' : '同频'}</span>
+                <span class="truncate" style={css(font(), { maxWidth: '100%', color: foreground, fontWeight: '600', textAlign: 'center' })}>{joined() ? roomName() || '壁画听歌房' : '壁画听歌房'}</span>
                 <ConnectionStatus joined={joined()} />
               </div>
             </Show>
@@ -564,7 +564,7 @@ export function App() {
         )}
       </Show>
       <Show when={helpOpen()}>
-        <Modal title="同频" onClose={() => setHelpOpen(false)}>
+        <Modal title="壁画听歌房" onClose={() => setHelpOpen(false)}>
           <div style={css({ display: 'flex', flexDirection: 'column', gap: 16 })}>
             <div style={css(font(4), { color: foreground, fontWeight: '600' })}>和朋友一起听同一首歌</div>
             <div style={css(font(), { color: muted, lineHeight: '26px' })}>创建或加入房间后，可以同步播放、搜索点歌、投票切歌，并在房间里聊天。</div>

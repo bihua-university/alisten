@@ -138,9 +138,9 @@ export default function RoomBrowser(props: {
   return (
     <div style={css({ display: 'flex', flexDirection: 'column', width: '100%', maxWidth: 1400, marginHorizontal: 'auto', paddingHorizontal: mobile() ? 16 : 24, paddingTop: mobile() ? 24 : 32, paddingBottom: mobile() ? 32 : 48 })}>
       <div style={css({ display: 'flex', flexDirection: 'column', marginBottom: 28, gap: 8 })}>
-        <div style={css(font(-2), { color: brand })}>同频</div>
+        <div style={css(font(-2), { color: brand })}>壁画听歌房</div>
         <div style={css(font(14), { color: foreground, fontWeight: '600' })}>好音乐，值得一起听。</div>
-        <div style={css(font(), { color: muted })}>找到你的听歌房，与同频的人分享此刻。</div>
+        <div style={css(font(), { color: muted })}>找到你的听歌房，与热爱音乐的人分享此刻。</div>
       </div>
       <div style={css({ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: mobile() ? 8 : 12, marginBottom: 20 })}>
         <div style={css({ display: 'flex', flexDirection: 'row', alignItems: 'center', flex: 1, minWidth: 0, height: mobile() ? 44 : 48, gap: 12, paddingHorizontal: mobile() ? 12 : 20, borderWidth: 1, borderColor: inputBorder, borderRadius: 999, backgroundColor: input })}>
